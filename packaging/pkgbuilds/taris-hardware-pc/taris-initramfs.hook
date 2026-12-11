@@ -1,0 +1,17 @@
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# The initramfs again when TarisOS's mkinitcpio settings change (the image and the installer put the
+# machine's own in /etc/mkinitcpio.conf.d/taris-*.conf)
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = etc/mkinitcpio.conf.d/taris-*.conf
+
+[Action]
+Description = Rebuilding the initramfs for TarisOS's settings...
+When = PostTransaction
+Depends = mkinitcpio
+Exec = /usr/bin/mkinitcpio -P

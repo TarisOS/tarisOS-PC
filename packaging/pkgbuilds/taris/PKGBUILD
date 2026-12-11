@@ -1,0 +1,27 @@
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# TarisOS: everything that makes it TarisOS (not the apps, which are installed on their own so any
+# of them can be removed)
+
+pkgname=taris
+pkgver=1.0.0
+pkgrel=3
+pkgdesc='TarisOS: a minimal, low-power desktop for x86_64 PCs'
+arch=('any')
+url='https://github.com/TarisOS/tarisOS-PC'
+license=('GPL-3.0-only')
+depends=(
+    'taris-keyring'
+    'taris-hardware-pc'
+    'taris-shell'
+    'taris-desktop'
+    'taris-login'
+    'taris-chromium'
+    'taris-snapshots'
+    'taris-firewall'
+    'taris-tor'
+    'taris-thumbnails'
+    'taris-wallpapers'
+    'taris-ai'
+)

@@ -1,0 +1,98 @@
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# What TarisOS PC installs (the installer's pacstrap list). Every package is explicit, so any of
+# them can be removed afterwards; the comment lines say why each group is here.
+#
+# The apps from taris-desktop's first-apps (VLC, Tor Browser, Taris Music, qBittorrent) are not
+# here: they're installed in the background as the first account logs in, so this list (and the
+# download) stays smaller.
+
+# Arch Linux, the kernel, the firmware and the processors' microcode
+base
+linux
+linux-firmware
+intel-ucode
+amd-ucode
+linux-headers
+mkinitcpio
+
+# Sound hardware (Intel's DSP firmware, the codecs' settings) and the command-line mixer
+sof-firmware
+alsa-ucm-conf
+alsa-utils
+
+# The root filesystem, the boot loader (GRUB on UEFI and BIOS) and removable media
+btrfs-progs
+grub
+efibootmgr
+dosfstools
+e2fsprogs
+exfatprogs
+ntfs-3g
+snapper
+
+# The network, Wi-Fi and Bluetooth
+networkmanager
+wpa_supplicant
+iw
+wireless-regdb
+bluez
+bluez-utils
+
+# Sound: PipeWire, with the PulseAudio and JACK interfaces apps expect
+pipewire
+pipewire-audio
+pipewire-pulse
+pipewire-jack
+pipewire-alsa
+wireplumber
+
+# Graphics: Mesa for Intel and AMD (the installer adds the NVIDIA driver when it finds one), the
+# Vulkan loader
+mesa
+lib32-mesa
+vulkan-icd-loader
+
+# TarisOS itself: the shell, the desktop, the login screen, snapshots and the hardware support
+taris
+
+# The apps
+kitty
+nautilus
+localsearch
+sushi
+fuzzel
+swappy
+chromium
+chromium-widevine
+gnome-text-editor
+neovim
+imv
+mpv
+evince
+gnome-disk-utility
+qt6-multimedia-ffmpeg
+kdeconnect
+sshfs
+udisks2
+gvfs
+gvfs-mtp
+upower
+flatpak
+yay
+base-devel
+git
+sudo
+xdg-user-dirs
+noto-fonts
+noto-fonts-emoji
+power-profiles-daemon
+
+# The console's font (vconsole.conf), the keymaps, and the usual text tools
+kbd
+terminus-font
+vim
+less
+man-db
+man-pages

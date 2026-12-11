@@ -1,0 +1,50 @@
+# The live system's packages (mkarchiso installs these into the installer image)
+
+# Arch Linux, with the firmware the installer needs to get online
+base
+linux
+linux-firmware
+intel-ucode
+amd-ucode
+archlinux-keyring
+mkinitcpio-archiso
+
+# Disks, filesystems and encryption
+btrfs-progs
+cryptsetup
+dosfstools
+e2fsprogs
+gptfdisk
+parted
+util-linux
+
+# Installing the system
+arch-install-scripts
+pacman
+
+# The installer's screen and a rescue shell
+dialog
+less
+nano
+vim
+man-db
+man-pages
+
+# The network (the installer downloads TarisOS from GitHub)
+networkmanager
+wpa_supplicant
+curl
+iproute2
+iputils
+
+# The console's font and keymap
+kbd
+terminus-font
+
+# The boot loaders of the live image (syslinux boots it on BIOS; systemd-boot on UEFI)
+syslinux
+
+# Looking at the machine
+pciutils
+usbutils
+dmidecode

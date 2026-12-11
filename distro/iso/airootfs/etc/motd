@@ -1,0 +1,5 @@
+TarisOS PC installer
+
+The installer starts automatically. If it doesn't, run: taris-install
+
+It installs TarisOS from the internet: connect to a network first (nmtui).

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+build() {
+    add_binary cryptsetup
+    add_binary blkid
+    add_module dm-crypt
+    # The ESP is mounted to read and leave the encryption markers (vfat)
+    add_module vfat
+    add_file /etc/fstab
+    add_runscript
+}
+
+help() {
+    cat <<HELPEOF
+TarisOS's disk encryption: encrypts the root in place once Settings asked for it (with a new disk
+password asked for on the boot screen), and carries on with an encryption that was interrupted.
+HELPEOF
+}

@@ -1,0 +1,146 @@
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Quickshell (git) for the TarisOS shell, installed side by side with any other quickshell (in
+# /opt). Based on the AUR quickshell-git PKGBUILD. Stripped; its debug info goes into
+# quickshell-taris-debug, for diagnosing crashes. TarisOS's patches (taris-*.patch): audio nodes
+# that report more channel volumes than channels (some microphones, and TarisOS's mono copy of the
+# DSP microphone) get their volume and mute state read and set instead of ignored. A patch that no
+# longer applies stops the build.
+
+_pkgname=quickshell
+pkgname=quickshell-taris
+pkgver=0.3.2.r11.g9b0f339
+pkgrel=1
+pkgdesc='Quickshell (git) in /opt, used by the TarisOS shell'
+arch=(x86_64 aarch64)
+url='https://git.outfoxxed.me/quickshell/quickshell'
+# The upstream's git server answers 502s now and then; makepkg has no fallback for a source, so
+# download_git below tries this official mirror when the upstream can't be reached
+_mirror='https://github.com/quickshell-mirror/quickshell'
+options=(strip debug)
+license=('LGPL-3.0-only')
+depends=(
+  'qt6-declarative'
+  'qt6-base'
+  'jemalloc'
+  'qt6-svg'
+  'libpipewire'
+  'libxcb'
+  'wayland'
+  'libdrm'
+  'mesa'
+  'cpptrace'
+  'polkit'
+)
+makedepends=(
+  'vulkan-headers'
+  'spirv-tools'
+  'qt6-shadertools'
+  'wayland'
+  'wayland-protocols'
+  'cli11'
+  'ninja'
+  'cmake'
+  'git'
+)
+source=("$_pkgname::git+$url.git"
+        'taris-volume.patch'
+        'NOTICE')
+sha256sums=('SKIP'
+            'b4c8b2d65aa6a98759a376e68e9e5c7884b3e96ceab18d3320effd5fe6792e91'
+            '2575ecb7ece53e826612340250a41ff4a7e30a063b515e075babf875eddf266c')
+
+# makepkg's own git downloader (/usr/share/makepkg/source/git.sh, pacman 7.1) with the mirror tried
+# when the upstream can't be cloned: a source has one URL and makepkg aborts rather than falling
+# back to another. Once cloned, the repo updates from whichever remote it has.
+download_git() {
+  if declare -p get_vcs > /dev/null 2>&1; then
+    (( get_vcs )) || return
+  fi
+
+  local netfile=$1 dir repo url remote
+  dir=$(get_filepath "$netfile")
+  [[ -z $dir ]] && dir="$SRCDEST/$(get_filename "$netfile")"
+  repo=$(get_filename "$netfile")
+  url=$(get_url "$netfile")
+  url=${url#git+}
+  url=${url%%#*}
+  url=${url%%\?*}
+
+  if [[ ! -d $dir ]] || dir_is_empty "$dir"; then
+    for remote in "$url" "$_mirror"; do
+      msg2 "$(gettext "Cloning %s %s repo...")" "$repo" "git"
+      if git clone --origin=origin --mirror "$remote" "$dir"; then
+        break
+      fi
+      warning "$(gettext "%s couldn't be cloned from %s; trying the mirror")" "$repo" "$remote"
+      rm -rf "$dir"
+    done
+    if [[ ! -d $dir ]] || dir_is_empty "$dir"; then
+      error "$(gettext "Failure while downloading %s %s repo")" "$repo" "git"
+      plainerr "$(gettext "Aborting...")"
+      exit 1
+    fi
+  elif (( ! HOLDVER )); then
+    cd_safe "$dir"
+    local remote_url
+    remote_url="$(git -c safe.bareRepository=all config --get remote.origin.url)"
+    if [[ ${url%%.git} != "${remote_url%%.git}" && ${_mirror%%.git} != "${remote_url%%.git}" ]]; then
+      error "$(gettext "%s is not a clone of %s")" "$dir" "$url"
+      plainerr "$(gettext "Aborting...")"
+      exit $E_NOT_A_CLONE_OF
+    fi
+    msg2 "$(gettext "Updating %s %s repo...")" "$repo" "git"
+    if ! git -c safe.bareRepository=all fetch --all -p; then
+      warning "$(gettext "Failure while updating %s %s repo")" "$repo" "git"
+    fi
+  fi
+
+  # Sanitise the clone: git attributes could otherwise alter files as they're exported
+  local git_dir
+  git_dir="$(git -c safe.bareRepository=all -C "$dir" rev-parse --absolute-git-dir)"
+  mkdir -p "$git_dir/info"
+  echo "* -export-subst -export-ignore" > "$git_dir/info/attributes"
+}
+
+_prefix=/opt/quickshell-taris
+
+pkgver() {
+  cd "$_pkgname"
+  git describe --long --tags --abbrev=7 --exclude='*[a-zA-Z][a-zA-Z]*' \
+    | sed -E 's/^[^0-9]*//;s/([^-]*-g)/r\1/;s/-/./g'
+}
+
+prepare() {
+  cd "$_pkgname"
+  patch -Np1 -i ../taris-volume.patch
+}
+
+build() {
+  cd "$_pkgname"
+  # From an empty build folder: makepkg keeps the last one, and its cache and precompiled headers
+  # are for the Qt it was built against (a Qt update then fails inside Qt's own headers)
+  rm -rf build
+  cmake -GNinja -B build \
+    -DCMAKE_BUILD_TYPE="RelWithDebInfo" \
+    -DCMAKE_INSTALL_PREFIX="$_prefix" \
+    -DDISTRIBUTOR="TarisOS (package: $pkgname)" \
+    -DINSTALL_QML_PREFIX=lib/qt6/qml
+
+  cmake --build build
+}
+
+package() {
+  cd "$_pkgname"
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "LICENSE" "$srcdir/NOTICE" -t "$pkgdir/usr/share/licenses/$pkgname"
+
+  install -dm755 "$pkgdir/usr/bin"
+  cat > "$pkgdir/usr/bin/taris-qs" <<SH
+#!/bin/sh
+export QML_IMPORT_PATH="$_prefix/lib/qt6/qml\${QML_IMPORT_PATH:+:\$QML_IMPORT_PATH}"
+exec $_prefix/bin/qs "\$@"
+SH
+  chmod 755 "$pkgdir/usr/bin/taris-qs"
+}

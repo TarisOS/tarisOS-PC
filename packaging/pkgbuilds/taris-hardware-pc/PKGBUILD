@@ -1,0 +1,74 @@
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# TarisOS PC's hardware support: the pieces that are generic to x86_64 machines and belong to
+# TarisOS rather than to the installer or the image. Apple-specific support (fans, camera, Touch
+# Bar, the USB-C display, Asahi's audio) lives in the Apple Silicon tree, not here.
+#
+# The boot loader is GRUB on UEFI, as the rest of TarisOS's integration expects (kernel options,
+# the factory-reset hook, the boot menu's name): the image and the installer set it up, this package
+# keeps its settings.
+
+pkgname=taris-hardware-pc
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='TarisOS PC: the hardware settings shared by x86_64 machines'
+arch=('x86_64')
+url='https://github.com/TarisOS/tarisOS-PC'
+license=('GPL-3.0-only')
+depends=(
+    'mkinitcpio'
+    'grub'
+    'efibootmgr'
+    'zram-generator'
+    'bash'
+    'systemd'
+    'kmod'
+    'polkit'
+    'iw'
+    'wireless-regdb'
+)
+backup=('etc/default/grub.d/taris.cfg')
+source=(
+    'zram.conf'
+    'taris-grub.cfg'
+    'grub-background.png'
+    'taris-initramfs.hook'
+    'taris-grub.hook'
+    '90-taris-battery.rules'
+    'regdom'
+    'taris-regdom.service'
+)
+sha256sums=(
+    '21191ad009c51717dee5051b38faf2fcbab116be6b36783a84e449530e3af64a'
+    'SKIP'
+    'SKIP'
+    'SKIP'
+    'SKIP'
+    'SKIP'
+    '193db0b33ad5ee5e457d64834fbfe53332e7f47fc06909f315dfa6db18de8b6e'
+    '55fa0dbb27b3307a63afbda34f262bce832ce756b9c0d113c372408061471bb4'
+)
+
+package() {
+    # Compressed swap in RAM
+    install -Dm644 zram.conf "$pkgdir/usr/lib/systemd/zram-generator.conf.d/50-taris.conf"
+
+    # The boot menu's background, over the firmware's logo until Plymouth starts
+    install -Dm644 taris-grub.cfg "$pkgdir/etc/default/grub.d/taris.cfg"
+    install -Dm644 grub-background.png "$pkgdir/usr/share/taris/grub-background.png"
+
+    # The initramfs again when TarisOS's mkinitcpio settings change, and GRUB's menu when its own do
+    install -Dm644 taris-initramfs.hook "$pkgdir/usr/share/libalpm/hooks/90-taris-initramfs.hook"
+    install -Dm644 taris-grub.hook "$pkgdir/usr/share/libalpm/hooks/91-taris-grub.hook"
+
+    # Battery charge thresholds (Settings > Power), where the machine's firmware exposes them
+    install -Dm644 90-taris-battery.rules "$pkgdir/usr/lib/udev/rules.d/90-taris-battery.rules"
+
+    # Wi-Fi's regulatory domain (the channels and power allowed) from the timezone, at boot and
+    # after the setup screen sets it
+    install -Dm755 regdom "$pkgdir/usr/lib/taris/regdom"
+    install -Dm644 taris-regdom.service "$pkgdir/usr/lib/systemd/system"
+    install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+    ln -s ../taris-regdom.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/taris-regdom.service"
+}

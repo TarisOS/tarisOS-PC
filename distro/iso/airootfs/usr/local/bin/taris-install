@@ -1,0 +1,681 @@
+#!/bin/bash
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# TarisOS PC's guided installer (the live image's tty1; also: taris-install).
+#
+# It erases one disk, or keeps what's on it and installs alongside the system already there (in
+# the disk's free space, sharing its EFI system partition), makes a btrfs root with @ (the
+# system), @home and, if asked, a LUKS2 container, installs Arch Linux and TarisOS from the
+# [taris] repository, sets up GRUB (with the other system in its menu), snapper's root
+# configuration and the first-boot setup screen, and records the system as installed in @factory
+# (factory reset).
+#
+# The disk layout is the one the rest of TarisOS expects: /boot is the EFI system partition on
+# UEFI (so GRUB can read the kernel and initramfs without unlocking the root, and disk encryption
+# can be turned on later from Settings), the root is btrfs with @ and @home, snapper's .snapshots
+# lives inside @, and @factory (the system as installed) in the btrfs top level.
+set -eu
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+MNT=/mnt
+TITLE="TarisOS PC installer"
+LOG=/tmp/taris-install.log
+UEFI=no
+ALONGSIDE=no
+LUKS=no
+DISK=
+ESP=
+ROOT_PART=
+ROOT_DEV=
+CRYPT=
+LUKS_PASSWORD=
+BEFORE_PARTS=
+finished=no
+: >"$LOG"
+
+cleanup() {
+	local rc=$?
+	set +e
+	swapoff -a 2>/dev/null
+	umount -R "$MNT" 2>/dev/null
+	[[ -n $CRYPT ]] && cryptsetup close "$CRYPT" 2>/dev/null
+	if [[ $finished != yes && $rc -ne 0 ]]; then
+		dialog --backtitle "$TITLE" --title "Installation stopped" --msgbox \
+			"The installation stopped unexpectedly (exit $rc).
+
+The log is in $LOG. You can look at it, fix what went wrong and run taris-install again." 0 0
+		exec /bin/bash -l
+	fi
+	return 0
+}
+trap cleanup EXIT
+
+# A command that fails stops the installation (a step's pipeline, the disk commands), with the
+# line it failed on in the log
+trap 'rc=$?; printf "taris-install: %s failed (line %s, exit %s)\n" "$BASH_COMMAND" "$LINENO" "$rc" | tee -a "$LOG" >&2' ERR
+
+say() {
+	dialog --backtitle "$TITLE" --msgbox "$1" 0 0
+}
+
+confirm() {
+	dialog --backtitle "$TITLE" --yesno "$1" 0 0
+}
+
+input() {
+	dialog --backtitle "$TITLE" --stdout --inputbox "$1" 0 0 "${2:-}"
+}
+
+password() {
+	dialog --backtitle "$TITLE" --stdout --insecure --passwordbox "$1" 0 0
+}
+
+menu() {
+	local text=$1
+	shift
+	dialog --backtitle "$TITLE" --stdout --menu "$text" 0 0 0 "$@"
+}
+
+fail_dialog() {
+	dialog --backtitle "$TITLE" --title "Installation failed" --msgbox "$1
+
+The log is in $LOG." 0 0
+}
+
+die() {
+	finished=yes
+	cleanup
+	fail_dialog "$*"
+	clear
+	printf 'Installation stopped: %s\n' "$*"
+	exec /bin/bash -l
+}
+
+cancel() {
+	finished=yes
+	cleanup
+	clear
+	printf 'Installation cancelled. Nothing else was changed.\n'
+	exec /bin/bash -l
+}
+
+# A visible step (its output is shown and kept in the log); a failure ends the installation
+step() {
+	local what=$1
+	shift
+	clear
+	printf '\n==> %s\n\n' "$what"
+	"$@" 2>&1 | tee -a "$LOG"
+	local rc=${PIPESTATUS[0]}
+	if ((rc != 0)); then
+		printf '\n%s failed (exit %d).\n' "$what" "$rc"
+		read -r -p "Press Enter to return to the installer..." _
+		die "$what failed (exit $rc)"
+	fi
+}
+
+online() {
+	curl -fsS --max-time 10 -o /dev/null https://geo.mirror.pkgbuild.com/ 2>/dev/null &&
+		curl -fsS --max-time 10 -o /dev/null https://github.com/ 2>/dev/null
+}
+
+start_network() {
+	systemctl start NetworkManager >/dev/null 2>&1 || true
+	timedatectl set-ntp true >/dev/null 2>&1 || true
+	systemctl start systemd-timesyncd >/dev/null 2>&1 || true
+}
+
+wait_for_network() {
+	local choice
+	start_network
+	while ! online; do
+		choice=$(menu "There's no internet connection.
+
+TarisOS is installed from the internet, so the installer needs one." \
+			wifi "Set up Wi-Fi or ethernet (nmtui)" \
+			retry "Try again" \
+			exit "Exit the installer") || cancel
+		case $choice in
+		wifi)
+			clear
+			nmtui || true
+			clear
+			;;
+		retry) ;;
+		*) cancel ;;
+		esac
+	done
+}
+
+check_keyring() {
+	local keyring=/etc/pacman.d/gnupg
+	timedatectl set-ntp true >/dev/null 2>&1 || true
+	if [[ ! -f $keyring/pubring.gpg && ! -f $keyring/pubring.kbx ]]; then
+		pacman-key --init
+		pacman-key --populate archlinux
+	fi
+	# TarisOS's key (taris-keyring's files are in the live image at this point)
+	pacman-key --populate taris
+}
+
+secure_boot() {
+	local var
+	for var in /sys/firmware/efi/efivars/SecureBoot-*; do
+		[[ -f $var ]] || continue
+		[[ $(od -An -t u1 -j 4 -N 1 "$var" 2>/dev/null | tr -d ' ') == 1 ]] && return 0
+	done
+	return 1
+}
+
+pick_disk() {
+	local -a items=()
+	local line name rest size model
+	while IFS= read -r line; do
+		name=${line%% *}
+		rest=${line#* }
+		size=${rest%% *}
+		model=${rest#* }
+		case $name in
+		/dev/loop* | /dev/zram* | /dev/sr* | /dev/ram* | /dev/dm-* | /dev/mapper/*) continue ;;
+		esac
+		# Not the installer medium itself (the ISO's label: profiledef.sh's iso_label)
+		lsblk -nlo LABEL "$name" 2>/dev/null | grep -qx TARISOS_PC && continue
+		items+=("$name" "$size  $model")
+	done < <(lsblk -dpno NAME,SIZE,MODEL 2>/dev/null)
+
+	((${#items[@]})) || die "No disks were found."
+	DISK=$(menu "Which disk should TarisOS be installed on?" "${items[@]}") || cancel
+	[[ -b $DISK ]] || die "$DISK isn't a disk."
+}
+
+partition_disk() {
+	wipefs -a "$DISK"
+	parted -s -a optimal "$DISK" mklabel gpt
+	if [[ $UEFI == yes ]]; then
+		parted -s -a optimal "$DISK" mkpart ESP fat32 1MiB 1025MiB
+		parted -s -a optimal "$DISK" set 1 esp on
+		parted -s -a optimal "$DISK" mkpart taris btrfs 1025MiB 100%
+	else
+		parted -s -a optimal "$DISK" mkpart bios_grub 1MiB 2MiB
+		parted -s -a optimal "$DISK" set 1 bios_grub on
+		parted -s -a optimal "$DISK" mkpart taris btrfs 2MiB 100%
+	fi
+	partprobe "$DISK"
+	udevadm settle
+}
+
+find_partitions() {
+	local -a parts=()
+	local try
+	for try in {1..20}; do
+		mapfile -t parts < <(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "part" { print $1 }')
+		if ((${#parts[@]} >= 2)); then
+			break
+		fi
+		sleep 0.5
+	done
+	((${#parts[@]} >= 2)) || die "The disk's partitions couldn't be read."
+	if [[ $UEFI == yes ]]; then
+		ESP=${parts[0]}
+		ROOT_PART=${parts[1]}
+	else
+		ROOT_PART=${parts[1]}
+	fi
+	[[ -b $ROOT_PART ]] || die "The root partition wasn't made."
+	if [[ $UEFI == yes ]]; then
+		[[ -b $ESP ]] || die "The EFI system partition wasn't made."
+	fi
+}
+
+# The EFI system partition already on the disk (a dual boot keeps it): a vfat partition with an
+# EFI folder (Windows' own boot files are in it)
+find_esp() {
+	local p
+	mkdir -p "$MNT/esp"
+	while read -r p; do
+		[[ -n $p ]] || continue
+		if mount -o ro "$p" "$MNT/esp" 2>/dev/null; then
+			if [[ -d $MNT/esp/EFI ]]; then
+				umount "$MNT/esp"
+				ESP=$p
+				return 0
+			fi
+			umount "$MNT/esp"
+		fi
+	done < <(lsblk -lnpo NAME,FSTYPE "$DISK" | awk '$2 == "vfat" { print $1 }')
+	return 1
+}
+
+# Installs in the disk's free space, keeping every partition already there (a dual boot): one new
+# btrfs partition, in the largest free region
+create_root_partition() {
+	local bs=0 be=0 size start end p try
+	BEFORE_PARTS=$(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "part" { print $1 }' | tr '\n' ' ')
+	read -r bs be < <(parted -m -s "$DISK" unit MiB print free |
+		awk -F: '$5 ~ /^free/ { s = $2; e = $3; sub(/MiB$/, "", s); sub(/MiB$/, "", e); if (e - s > best) { best = e - s; bs = s; be = e } } END { printf "%.2f %.2f\n", bs + 0, be + 0 }') || true
+	size=$(awk -v s="$bs" -v e="$be" 'BEGIN { print int(e - s) }')
+	if ((size < 20480)); then
+		say "There's no free space on $DISK for TarisOS (at least 20 GB is needed).
+
+Shrink Windows first: start Windows, open Disk Management (right-click the Start button), right-click the partition to shrink and choose Shrink Volume. Then start the installer again."
+		cancel
+	fi
+	start=$(awk -v x="$bs" 'BEGIN { print int(x) + 1 }')
+	end=$(awk -v x="$be" 'BEGIN { print int(x) }')
+	parted -s -a optimal "$DISK" unit MiB mkpart taris btrfs "${start}MiB" "${end}MiB" ||
+		die "The new partition couldn't be made."
+	partprobe "$DISK" || true
+	udevadm settle
+	# The new partition: the one that wasn't there before
+	for ((try = 1; try <= 20; try++)); do
+		while read -r p; do
+			if [[ " $BEFORE_PARTS " != *" $p "* ]]; then
+				ROOT_PART=$p
+				return 0
+			fi
+		done < <(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "part" { print $1 }')
+		sleep 0.5
+	done
+	die "The new partition couldn't be found."
+}
+
+ask_password() {
+	local p1 p2
+	while :; do
+		p1=$(password "Choose a disk password.
+
+It will be asked for every time the computer starts.") || cancel
+		if [[ -z $p1 ]]; then
+			say "The password can't be empty."
+			continue
+		fi
+		p2=$(password "Enter the disk password again.") || cancel
+		[[ $p1 == "$p2" ]] && break
+		say "The passwords don't match."
+	done
+	LUKS_PASSWORD=$p1
+}
+
+make_luks() {
+	wipefs -a "$ROOT_PART" || return 1
+	printf '%s' "$LUKS_PASSWORD" |
+		cryptsetup luksFormat --batch-mode --type luks2 --key-file - "$ROOT_PART" 2>&1 |
+		tee -a "$LOG"
+	((PIPESTATUS[1] == 0)) || return 1
+	printf '%s' "$LUKS_PASSWORD" |
+		cryptsetup open --key-file - "$ROOT_PART" taris-root 2>&1 |
+		tee -a "$LOG"
+	((PIPESTATUS[1] == 0)) || return 1
+	unset LUKS_PASSWORD
+	[[ -b /dev/mapper/taris-root ]]
+}
+
+make_filesystems() {
+	# The EFI system partition is only made when TarisOS has the disk to itself: a dual boot
+	# keeps the one there, with the other system's boot files
+	if [[ $UEFI == yes && $ALONGSIDE == no ]]; then
+		mkfs.fat -F32 -n TARIS_ESP "$ESP"
+	fi
+	mkfs.btrfs -f -L taris-root "$ROOT_DEV"
+}
+
+make_subvolumes() {
+	mount "$ROOT_DEV" "$MNT"
+	btrfs subvolume create "$MNT/@" >/dev/null
+	btrfs subvolume create "$MNT/@home" >/dev/null
+	umount "$MNT"
+	mount -o compress=zstd:1,subvol=@ "$ROOT_DEV" "$MNT"
+	mkdir -p "$MNT/boot" "$MNT/home"
+	if [[ $UEFI == yes ]]; then
+		mount "$ESP" "$MNT/boot"
+	fi
+	mount -o compress=zstd:1,subvol=@home "$ROOT_DEV" "$MNT/home"
+}
+
+# The system's own settings, after pacstrap has made /etc: the filesystem table, the name, the
+# locale, the console, and the initramfs's root/encryption settings and GRUB's kernel options
+write_config() {
+	local root_uuid esp_uuid
+	root_uuid=$(blkid -s UUID -o value "$ROOT_DEV") || die "The root filesystem has no UUID."
+	[[ $UEFI == no ]] || esp_uuid=$(blkid -s UUID -o value "$ESP") || die "The EFI partition has no UUID."
+
+	{
+		printf '# /etc/fstab: static file system information (TarisOS)\n'
+		printf '#\n'
+		printf '# <file system> <dir> <type> <options> <dump> <pass>\n'
+		printf 'UUID=%s / btrfs rw,relatime,compress=zstd:1,subvol=@ 0 0\n' "$root_uuid"
+		printf 'UUID=%s /home btrfs rw,relatime,compress=zstd:1,subvol=@home 0 0\n' "$root_uuid"
+		if [[ $UEFI == yes ]]; then
+			printf 'UUID=%s /boot vfat rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro 0 2\n' "$esp_uuid"
+		fi
+	} >"$MNT/etc/fstab"
+
+	printf 'tarisos\n' >"$MNT/etc/hostname"
+	printf 'LANG=en_US.UTF-8\n' >"$MNT/etc/locale.conf"
+	printf 'KEYMAP=us\nFONT=ter-132b\n' >"$MNT/etc/vconsole.conf"
+
+	mkdir -p "$MNT/etc/mkinitcpio.conf.d" "$MNT/etc/default/grub.d" "$MNT/etc/taris"
+	# GRUB finds the server's kernel from the root it boots: the btrfs subvolume, and the disk
+	# when it's encrypted
+	printf 'GRUB_CMDLINE_LINUX="rootflags=subvol=@"\n' >"$MNT/etc/default/grub.d/taris-root.cfg"
+	if [[ $ALONGSIDE == yes ]]; then
+		cat >"$MNT/etc/default/grub.d/taris-zz-dualboot.cfg" <<'CONF'
+# TarisOS: the boot menu is shown (the other system is in it), with a few seconds to choose
+GRUB_TIMEOUT=5
+GRUB_TIMEOUT_STYLE=menu
+GRUB_DISABLE_OS_PROBER=false
+CONF
+		cat >"$MNT/etc/mkinitcpio.conf.d/taris-00-compression.conf" <<'CONF'
+# TarisOS: the initramfs compressed harder than the default, as the EFI system partition it shares
+# with the other system has little room
+COMPRESSION="xz"
+CONF
+	fi
+	if [[ $LUKS == yes ]]; then
+		cat >"$MNT/etc/mkinitcpio.conf.d/taris-00-root.conf" <<'CONF'
+# TarisOS: the btrfs root, and the disk unlock (Plymouth's password prompt) before it's mounted
+MODULES=(btrfs)
+HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block plymouth encrypt filesystems fsck)
+CONF
+		local partuuid
+		partuuid=$(blkid -s PARTUUID -o value "$ROOT_PART") || die "The root partition has no PARTUUID."
+		cat >"$MNT/etc/default/grub.d/taris-crypt.cfg" <<CONF
+# TarisOS: the encrypted root, unlocked by the initramfs (the Plymouth prompt)
+GRUB_CMDLINE_LINUX_DEFAULT="\${GRUB_CMDLINE_LINUX_DEFAULT} cryptdevice=PARTUUID=$partuuid:root:allow-discards quiet splash"
+CONF
+		# What a factory reset keeps: the disk stays encrypted
+		cat >"$MNT/etc/taris/encryption.keep" <<'KEEP'
+/etc/fstab
+/etc/crypttab
+/etc/machine-id
+/etc/default/grub.d/taris-root.cfg
+/etc/default/grub.d/taris-crypt.cfg
+/etc/mkinitcpio.conf.d/taris-00-root.conf
+/etc/plymouth/plymouthd.conf
+/etc/taris/encryption.keep
+KEEP
+	else
+		cat >"$MNT/etc/mkinitcpio.conf.d/taris-00-root.conf" <<'CONF'
+# TarisOS: the btrfs root
+MODULES=(btrfs)
+CONF
+	fi
+}
+
+# The graphics driver the machine's firmware has: Mesa covers Intel and AMD, NVIDIA needs its own
+# (nvidia-open is for Turing and newer; older cards take nvidia instead)
+gpu_packages() {
+	local ids
+	ids=$(lspci -nn 2>/dev/null | awk '/\[(0300|0301|0302|0380)\]/ { print }')
+	[[ -n $ids ]] || return 0
+	if grep -q '\[10de:' <<<"$ids"; then
+		echo "nvidia-open nvidia-utils lib32-nvidia-utils"
+	fi
+	if grep -q '\[1002:' <<<"$ids"; then
+		echo "vulkan-radeon lib32-vulkan-radeon"
+	fi
+	if grep -q '\[8086:' <<<"$ids"; then
+		echo "vulkan-intel lib32-vulkan-intel"
+	fi
+	if ! grep -qE '\[(10de|1002|8086):' <<<"$ids"; then
+		# A virtual machine: the software Vulkan driver
+		echo "vulkan-swrast"
+	fi
+}
+
+install_system() {
+	local -a packages=() extra=()
+	mapfile -t packages < <(grep -v '^[[:space:]]*\(#\|$\)' /usr/share/taris/installer/packages)
+	((${#packages[@]})) || die "The installer's package list is empty."
+	read -r -a extra <<<"$(gpu_packages)"
+	# The other system's boot entry in GRUB's menu
+	[[ $ALONGSIDE == no ]] || extra+=(os-prober)
+	pacstrap -P "$MNT" "${packages[@]}" "${extra[@]}"
+	rm -rf "$MNT"/var/cache/pacman/pkg/* 2>/dev/null || true
+}
+
+configure_system() {
+	arch-chroot "$MNT" env LUKS="$LUKS" UEFI="$UEFI" ALONGSIDE="$ALONGSIDE" DISK="$DISK" /bin/bash -euo pipefail -s <<'CHROOT'
+sed -i 's/^#\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+locale-gen
+
+grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts || echo '127.0.1.1 tarisos.localdomain tarisos' >>/etc/hosts
+
+systemctl enable NetworkManager.service systemd-timesyncd.service power-profiles-daemon.service \
+    greetd.service bluetooth.service fstrim.timer
+systemctl disable systemd-networkd.service systemd-networkd.socket iwd.service sshd.service 2>/dev/null || true
+systemctl mask systemd-networkd-wait-online.service systemd-firstboot.service
+systemctl set-default graphical.target
+
+# No root password: the setup screen makes the first account, an administrator (sudo, wheel)
+passwd -l root || true
+pacman-key --populate taris >/dev/null 2>&1 || true
+
+# First boot: the setup screen (until it has made the first account); factory reset can come back
+mkdir -p /var/lib/taris /etc/taris
+touch /var/lib/taris/setup-pending /etc/taris/factory
+
+# The greeter's look before anyone has logged in: a new account's (the Taris theme, its
+# wallpaper). In a PID namespace of its own: applying a theme signals running apps to reload
+# theirs, which would reach the installer's.
+look=$(mktemp -d)
+unshare --pid --fork --mount-proc env -i PATH=/usr/bin HOME="$look" \
+    XDG_CONFIG_HOME="$look/.config" XDG_STATE_HOME="$look/.local/state" \
+    XDG_DATA_HOME="$look/.local/share" LANG=en_US.UTF-8 \
+    /usr/lib/taris/user-defaults >/dev/null 2>&1 || true
+mkdir -p /var/lib/taris/greeter/state/taris/wallpaper
+[[ -f $look/.local/state/taris/scheme.json ]] &&
+    install -m644 "$look/.local/state/taris/scheme.json" /var/lib/taris/greeter/state/taris/scheme.json
+echo /usr/share/backgrounds/taris/17.webp >/var/lib/taris/greeter/state/taris/wallpaper/path.txt
+rm -rf "$look"
+chown -R root:wheel /var/lib/taris/greeter
+chmod -R g+w /var/lib/taris/greeter
+find /var/lib/taris/greeter -type d -exec chmod 2775 {} +
+
+# Snapshots before every package change (taris-snapshot-*.hook), and the .snapshots subvolume
+snapper --no-dbus -c root create-config -t taris /
+
+# The apps from Flathub (the App Store)
+if command -v flatpak >/dev/null; then
+    flatpak remote-add --system --if-not-exists flathub \
+        https://dl.flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
+fi
+
+# The encrypted boot: TarisOS's boot screen and its password prompt
+if [[ $LUKS == yes ]] && command -v plymouth-set-default-theme >/dev/null; then
+    plymouth-set-default-theme taris
+fi
+
+# The initramfs with the settings written before this chroot, and GRUB
+# A shared EFI system partition can be small: in a dual boot only the default initramfs is made
+# (the fallback is for a disk moved to another machine)
+if [[ $ALONGSIDE == yes ]]; then
+    sed -i "s/^PRESETS=.*/PRESETS=('default')/" /etc/mkinitcpio.d/linux.preset
+    rm -f /boot/initramfs-linux-fallback.img
+fi
+mkinitcpio -P
+if [[ $UEFI == yes ]]; then
+    if ! grub-install --target=x86_64-efi --efi-directory=/boot --boot-directory=/boot \
+        --bootloader-id=TarisOS --recheck; then
+        # The firmware variables aren't writable here: the fallback file still boots
+        grub-install --target=x86_64-efi --efi-directory=/boot --boot-directory=/boot \
+            --bootloader-id=TarisOS --no-nvram --recheck
+    fi
+    # The firmware's fallback boot file: TarisOS's when it has the disk, left alone in a dual boot
+    # (it's the other system's)
+    if [[ $ALONGSIDE == no ]]; then
+        mkdir -p /boot/EFI/BOOT
+        cp -f /boot/EFI/TarisOS/grubx64.efi /boot/EFI/BOOT/BOOTX64.EFI
+    fi
+else
+    grub-install --target=i386-pc --boot-directory=/boot --recheck "$DISK"
+fi
+grub-mkconfig -o /boot/grub/grub.cfg
+
+# In a dual boot, GRUB first, so its menu (the other system included) is what starts
+if [[ $ALONGSIDE == yes ]]; then
+    order=$(efibootmgr | sed -n 's/^BootOrder: //p') || order=
+    entry=$(efibootmgr | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*\{0,1\} TarisOS.*/\1/p' | head -1) || entry=
+    if [[ -n $entry ]]; then
+        new=$entry
+        for e in ${order//,/ }; do
+            [[ $e == "$entry" ]] || new+=",$e"
+        done
+        efibootmgr -o "$new" >/dev/null ||
+            echo "The boot order couldn't be changed: choose TarisOS in the firmware's boot menu."
+    fi
+fi
+CHROOT
+}
+
+make_factory() {
+	sync
+	umount -R "$MNT"
+	mount -o subvolid=5 "$ROOT_DEV" "$MNT"
+	btrfs subvolume snapshot -r "$MNT/@" "$MNT/@factory"
+	umount "$MNT"
+}
+
+finish() {
+	sync
+	umount -R "$MNT" 2>/dev/null || true
+	swapoff -a 2>/dev/null || true
+	if [[ $LUKS == yes ]]; then
+		cryptsetup close "$CRYPT"
+		CRYPT=
+	fi
+	finished=yes
+	trap - EXIT
+	if [[ $ALONGSIDE == yes ]]; then
+		say "TarisOS is installed.
+
+Its boot menu also offers the system that was already on the disk. Remove the installation medium and press OK to restart."
+	else
+		say "TarisOS is installed.
+
+Remove the installation medium and press OK to restart."
+	fi
+	reboot
+}
+
+# --- the installation ------------------------------------------------------------------------
+
+[[ $EUID -eq 0 ]] || die "The installer must run as root."
+[[ $(uname -m) == x86_64 ]] || die "This installer is for x86_64 PCs (this is $(uname -m))."
+[[ -s /usr/share/taris/installer/packages ]] || die "The installer's package list is missing."
+[[ -d /sys/firmware/efi ]] && UEFI=yes
+
+wait_for_network
+
+say "This installs TarisOS on this computer.
+
+It installs on the disk you choose: either erasing it, or alongside the system that's already on
+it, keeping it and its files. Make a backup of anything you need first.
+
+It installs from the internet, so it needs a connection. The computer will start at the setup
+screen, where you make your account.
+
+This computer started in $( [[ $UEFI == yes ]] && echo 'UEFI mode' || echo 'BIOS (legacy) mode' )."
+
+if secure_boot; then
+	confirm "Secure Boot is on.
+
+TarisOS's boot loader isn't signed for it, so the computer won't start TarisOS until Secure Boot
+is turned off in the firmware's settings (or TarisOS's key is enrolled).
+
+Continue anyway?" || cancel
+fi
+
+pick_disk
+# A dual boot needs UEFI (Windows' EFI system partition is shared): on BIOS, the disk is erased
+if [[ $UEFI == yes ]]; then
+	choice=$(menu "How should TarisOS use $DISK?
+
+Erasing it installs TarisOS alone. Installing alongside keeps the system that's on it (Windows, say) and its files." \
+		erase "Erase the whole disk (TarisOS only)" \
+		alongside "Install alongside what's on it (keep it)") || cancel
+	[[ $choice == alongside ]] && ALONGSIDE=yes
+fi
+
+if [[ $ALONGSIDE == yes ]]; then
+	if ! find_esp; then
+		say "No EFI system partition was found on $DISK.
+
+TarisOS installs alongside another system only on a UEFI computer, with the other system's EFI partition."
+		cancel
+	fi
+	mount -o ro "$ESP" "$MNT/esp" 2>/dev/null || die "The EFI system partition couldn't be mounted."
+	esp_free=$(df -m --output=avail "$MNT/esp" | tail -1 | tr -d '[:space:]')
+	umount "$MNT/esp"
+	rmdir "$MNT/esp" 2>/dev/null || true
+	confirm "Install TarisOS alongside the system on $DISK?
+
+Nothing on it is erased: TarisOS goes in the disk's free space, and its boot files share the EFI system partition ($ESP, $esp_free MB free). Shut the other system down fully first (not Fast Startup, not hibernate)." || cancel
+	if lsblk -lnpo FSTYPE "$DISK" | grep -qi bitlocker; then
+		confirm "The system on this disk is encrypted with BitLocker.
+
+TarisOS won't touch it, but changing the boot entry can make it ask for its recovery key at the next start. Keep the key at hand (or turn BitLocker off in the other system first).
+
+Continue?" || cancel
+	fi
+	if ((esp_free < 150)); then
+		confirm "The EFI system partition has only $esp_free MB free. GRUB, the kernel and the initramfs are written there (the other system's boot files stay where they are), so the installation may run out of space.
+
+Continue anyway?" || cancel
+	fi
+else
+	typed=$(input "This erases everything on $DISK.
+
+Type ERASE to continue." "") || cancel
+	if [[ $typed != ERASE ]]; then
+		say "Nothing was changed."
+		cancel
+	fi
+fi
+
+if confirm "Encrypt the disk?
+
+The disk password will be asked for every time the computer starts."; then
+	LUKS=yes
+	ask_password
+fi
+confirm "Install TarisOS on $DISK now?
+
+Disk: $( [[ $ALONGSIDE == yes ]] && echo 'alongside what is on it (kept)' || echo 'the whole disk (erased)' )
+Mode: $( [[ $UEFI == yes ]] && echo 'UEFI' || echo 'BIOS' )
+Encryption: $( [[ $LUKS == yes ]] && echo 'LUKS2 (the whole root)' || echo 'none' )
+
+The installation takes 10–30 minutes, depending on the connection and the disk." || cancel
+
+step "Checking TarisOS's signing key..." check_keyring
+if [[ $ALONGSIDE == yes ]]; then
+	clear
+	printf '\n==> Making room for TarisOS on %s...\n\n' "$DISK"
+	create_root_partition
+else
+	step "Partitioning $DISK..." partition_disk
+	find_partitions
+fi
+# The encryption comes before the filesystems: they're made inside the unlocked container
+if [[ $LUKS == yes ]]; then
+	clear
+	printf '\n==> Encrypting the root partition...\n\n' | tee -a "$LOG"
+	if make_luks; then
+		CRYPT=taris-root
+		ROOT_DEV=/dev/mapper/taris-root
+	else
+		die "The disk couldn't be encrypted."
+	fi
+else
+	ROOT_DEV=$ROOT_PART
+fi
+step "Making the filesystems..." make_filesystems
+step "Making the btrfs subvolumes..." make_subvolumes
+step "Installing Arch Linux and TarisOS (this takes a while)..." install_system
+step "Writing the system's settings..." write_config
+step "Configuring TarisOS..." configure_system
+step "Recording the system as installed (factory reset)..." make_factory
+
+finish

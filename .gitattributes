@@ -1,0 +1,3 @@
+# Text files are stored and checked out with LF line endings: TarisOS builds and runs on Linux,
+# and the PKGBUILDs' checksums are for LF content (a CRLF checkout would break every build).
+* text=auto eol=lf

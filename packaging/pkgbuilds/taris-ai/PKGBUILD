@@ -1,0 +1,37 @@
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# TarisOS's local models: the Qwen models pulled into Ollama, the context they are loaded with
+# (set for the machine's RAM), and OpenCode's settings for them (the thinking variants, and the 2B
+# model selected by default).
+
+pkgname=taris-ai
+pkgver=1.0.0
+pkgrel=2
+pkgdesc='TarisOS: Ollama'"'"'s local Qwen models and OpenCode'"'"'s settings for them'
+arch=('any')
+url='https://github.com/TarisOS/tarisOS-PC'
+license=('GPL-3.0-only')
+depends=('ollama')
+
+source=('ai-setup'
+        'taris-ai-setup.service'
+        'taris-ai-setup.timer'
+        'opencode.json'
+        'ollama-service.conf')
+sha256sums=('776940313ae603b442f86b54e9b3603409f5cc40a06fc95a570a3a1257c1922d'
+            '63db610fcde19af8b405f72b2efa3e694f257614954f8e85dbe66c709f4274d2'
+            '3131c67b532feb375fe6002284ad4283d744e74cd9f2d87eb4068e029357632d'
+            'c96a583fcb50f8458b3dd340e929aa3ed13da68d33e71b2936e48af85c77e252'
+            '60258af65233bb2dd3498e7a350e935e0c90094ca1d3e67840da19dc37e239e6')
+backup=('etc/opencode/opencode.json')
+
+package() {
+    install -Dm755 ai-setup "$pkgdir/usr/lib/taris/ai-setup"
+    install -Dm644 taris-ai-setup.service taris-ai-setup.timer -t "$pkgdir/usr/lib/systemd/system"
+    install -d "$pkgdir/usr/lib/systemd/system/timers.target.wants"
+    ln -s ../taris-ai-setup.timer "$pkgdir/usr/lib/systemd/system/timers.target.wants/taris-ai-setup.timer"
+    # Ollama's settings for this machine, read by its service
+    install -Dm644 ollama-service.conf "$pkgdir/usr/lib/systemd/system/ollama.service.d/taris.conf"
+    install -Dm644 opencode.json "$pkgdir/etc/opencode/opencode.json"
+}
