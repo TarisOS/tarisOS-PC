@@ -44,6 +44,9 @@ prepare() {
 build() {
     cd "$srcdir/music"
     export CARGO_HOME="$srcdir/cargo"
+    # ring (through Tauri's TLS) compiles C and assembly with the C compiler: as GCC LTO IR
+    # (makepkg's -flto) rust-lld can't link it (a known ring issue), so plain objects instead
+    export CFLAGS="${CFLAGS:-} -fno-lto" CXXFLAGS="${CXXFLAGS:-} -fno-lto"
     # The program only (no .deb or AppImage bundles)
     npm run tauri build -- --no-bundle
 }

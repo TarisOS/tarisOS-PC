@@ -68,7 +68,7 @@ package() {
     # Wi-Fi's regulatory domain (the channels and power allowed) from the timezone, at boot and
     # after the setup screen sets it
     install -Dm755 regdom "$pkgdir/usr/lib/taris/regdom"
-    install -Dm644 taris-regdom.service "$pkgdir/usr/lib/systemd/system"
+    install -Dm644 taris-regdom.service "$pkgdir/usr/lib/systemd/system/taris-regdom.service"
     install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
     ln -s ../taris-regdom.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/taris-regdom.service"
 }
