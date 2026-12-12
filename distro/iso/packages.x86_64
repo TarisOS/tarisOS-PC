@@ -48,3 +48,16 @@ syslinux
 pciutils
 usbutils
 dmidecode
+
+# The installer's screen: the Taris shell (Hyprland and Quickshell), from TarisOS's repository
+taris-keyring
+taris-shell
+taris-desktop
+taris-login
+taris-wallpapers
+
+# Its programs, graphics and sound
+python
+mesa
+pipewire
+wireplumber

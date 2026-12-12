@@ -10,7 +10,7 @@
 
 pkgname=taris-login
 pkgver=1.0.0
-pkgrel=6
+pkgrel=7
 pkgdesc='TarisOS: the login screen (greetd and the shell greeter)'
 arch=('any')
 url='https://github.com/TarisOS/tarisOS-PC'
@@ -45,7 +45,7 @@ source=(
     'field.py'
 )
 sha256sums=('71427847d0d0a1f00c7836c37112fae0d1c5662fd2686f581804b87b9db97a0b'
-            '08cbc376d68b951445698013374fa321f22774817c42d5fed8ea52c2615d75ef'
+            '2a579c948ef6b588e6350408bba5f1642c92c5d165d1807bc33f94e43c177232'
             '90e95ca655432e4c98561b03717531fba3afd830f9977dead9b57e0314513409'
             'c019e310b51eb6330ba3be5d33b9ca0d5a9398aa0956662cce1162c7741b162d'
             'a70266177de5c369346c9d80a5097a00129809362eb2f68cc005dcecf860ecee'

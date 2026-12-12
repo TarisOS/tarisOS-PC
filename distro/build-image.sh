@@ -50,16 +50,73 @@ rm -rf "$build"
 mkdir -p "$profile" "$work" "$images"
 cp -a "$profile_src/." "$profile/"
 
-# The live system trusts TarisOS's key (the installer populates its keyring with it), and its
-# pacman knows where the repository is. pacstrap copies both into the installed system.
-install -d "$profile/airootfs/usr/share/pacman/keyrings"
-install -m644 "$keyring/taris.gpg" "$keyring/taris-trusted" "$keyring/taris-revoked" \
-	"$profile/airootfs/usr/share/pacman/keyrings/"
-sed -i "s|@TARIS_REPO_SERVER@|$TARIS_REPO_SERVER|" "$profile/airootfs/etc/pacman.conf"
-grep -qF "Server = $TARIS_REPO_SERVER" "$profile/airootfs/etc/pacman.conf" ||
-	die "the live system's pacman.conf has no repository address"
-! grep -qF '@TARIS_REPO_SERVER@' "$profile/airootfs/etc/pacman.conf" ||
-	die "the live system's pacman.conf still has the repository placeholder"
+# The live system's TarisOS packages (the installer's screen) come from the repository built here
+cat >>"$profile/pacman.conf" <<EOF
+
+[taris]
+SigLevel = Never
+Server = file://$TARIS_OUT/repo
+EOF
+
+# Runs a command that downloads something, up to 5 times: servers often reset connections part-way
+retry() {
+	local try
+	for try in 1 2 3 4 5; do
+		"$@" && return 0
+		((try < 5)) || break
+		echo "$1 failed (try $try of 5); trying again in 20 s..." >&2
+		sleep 20
+	done
+	return 1
+}
+
+# The live system trusts TarisOS's key through its taris-keyring package (in the repository
+# below), as an installed system does: the installer populates its keyring with it.
+
+# The whole install carried on the ISO: TarisOS's repository, and every Arch Linux package the
+# installer can need (the target package list, each graphics driver it may add, and os-prober for
+# a dual boot). The live system's pacman reads them from the ISO, so installing needs no network;
+# the installed system gets the online configuration afterwards.
+echo "## Collecting the packages the installer carries..."
+offline=$profile/airootfs/usr/share/taris/offline
+db=$build/pacman-db
+conf=$build/offline-pacman.conf
+mkdir -p "$offline/arch" "$offline/taris" "$db"
+cp -aL "$TARIS_OUT/repo/." "$offline/taris/"
+cat >"$conf" <<EOF
+[options]
+Architecture = $TARIS_ARCH
+SigLevel = Optional TrustAll
+[core]
+Include = /etc/pacman.d/mirrorlist
+[extra]
+Include = /etc/pacman.d/mirrorlist
+[multilib]
+Include = /etc/pacman.d/mirrorlist
+[taris]
+# Just the packages copied into the ISO here: they're TarisOS's own, and the ISO's pacman
+# verifies them with TarisOS's key when it installs them
+SigLevel = Never
+Server = file://$TARIS_OUT/repo
+EOF
+mapfile -t target < <(grep -v '^[[:space:]]*\(#\|$\)' "$profile_src/airootfs/usr/share/taris/installer/packages")
+retry pacman -Sy --dbpath "$db" --config "$conf" >/dev/null
+retry pacman -Sw --noconfirm --dbpath "$db" --config "$conf" --cachedir "$offline/arch" \
+	"${target[@]}" os-prober nvidia-open nvidia-utils lib32-nvidia-utils \
+	vulkan-radeon lib32-vulkan-radeon vulkan-intel lib32-vulkan-intel vulkan-swrast >/dev/null
+# TarisOS's own packages are in its repository already, not twice
+for p in "$offline"/taris/*.pkg.tar.*; do
+	rm -f "$offline/arch/${p##*/}"
+done
+(cd "$offline/arch" && repo-add -q offline.db.tar.gz ./*.pkg.tar.zst)
+echo "## The offline packages: $(du -sh "$offline" | cut -f1)"
+
+# The installed system's configuration, with the published repository
+sed -i "s|@TARIS_REPO_SERVER@|$TARIS_REPO_SERVER|" "$profile/airootfs/usr/share/taris/installer/pacman.conf"
+grep -qF "Server = $TARIS_REPO_SERVER" "$profile/airootfs/usr/share/taris/installer/pacman.conf" ||
+	die "the installed system's pacman.conf has no repository address"
+! grep -qF '@TARIS_REPO_SERVER@' "$profile/airootfs/usr/share/taris/installer/pacman.conf" ||
+	die "the installed system's pacman.conf still has the repository placeholder"
 
 echo "## Building the ISO (this takes a while)..."
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(date +%s)}

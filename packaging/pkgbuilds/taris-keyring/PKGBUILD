@@ -14,8 +14,8 @@ url='https://github.com/TarisOS/tarisOS-PC'
 license=('GPL-3.0-only')
 install=taris-keyring.install
 source=('taris.gpg' 'taris-trusted' 'taris-revoked')
-sha256sums=('cb3f81a57d288c39c38202123279f3eaacbab4ead68d498c3500a4b4f3985416'
-            'd5e2eea3be67db181cf5660ac17dc3c54c47c5ff53f6d8f52d918228e79cb794'
+sha256sums=('60db3e0faaeb47e46cfc235d8fb831c7772365ab6a16f8d6176cb6e5c9b6b1c5'
+            '974377e72e9507926d2e812f4d9e0b153b20f70e6f0233fcdf42249fdf4fb33b'
             'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
 
 package() {

@@ -100,8 +100,9 @@ if("shell" IN_LIST ENABLE_MODULES)
     string(REPLACE "settings.watchFiles: true" "settings.watchFiles: false" SHELL_QML "${SHELL_QML}")
     file(WRITE "${CMAKE_BINARY_DIR}/qml/shell.qml" "${SHELL_QML}")
     install(FILES "${CMAKE_BINARY_DIR}/qml/shell.qml" DESTINATION "${INSTALL_QSCONFDIR}")
-    # The greeter and the first-boot setup screen (taris-login runs them through greetd)
-    install(FILES greeter.qml setup.qml DESTINATION "${INSTALL_QSCONFDIR}")
+    # The greeter, the first-boot setup screen and the installer (taris-login runs the first two
+    # through greetd; the installer runs on the live image)
+    install(FILES greeter.qml setup.qml installer.qml DESTINATION "${INSTALL_QSCONFDIR}")
 
     install(FILES LICENSE DESTINATION "${INSTALL_QSCONFDIR}")
 endif()

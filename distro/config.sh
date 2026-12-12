@@ -23,13 +23,13 @@ TARIS_IMAGE_NAME=tarisos-pc
 # Built from the AUR into the repository (fetched when the repository is built; a changed
 # PKGBUILD is shown for review before it's built)
 TARIS_AUR_PACKAGES=(yay vscodium-bin nordvpn-bin lyrebird-proxy tela-icon-theme whitesur-icon-theme
-	fluent-icon-theme-git tor-browser-bin chromium-widevine evdi-dkms)
+	fluent-icon-theme-git tor-browser-bin evdi-dkms)
 
 # This repository's own packages, in build order (each needs the ones before it installed to build)
 TARIS_PACKAGES=(
 	libcava qt6-m3shapes-git ttf-rubik-vf python-materialyoucolor taris-music
 	quickshell-taris taris-cli qmltermwidget-taris taris-shell
-	taris-keyring taris-hardware-pc taris-desktop taris-login taris-chromium taris-snapshots
+	taris-keyring taris-hardware-pc taris-desktop taris-login taris-chromium chromium-widevine taris-snapshots
 	taris-firewall taris-tor taris-thumbnails taris-wallpapers taris-dev taris-ai taris
 )
 

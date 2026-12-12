@@ -1,0 +1,498 @@
+#!/usr/bin/python3 -I
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""TarisOS PC's installer engine: what it can install on, and the installation itself.
+
+Reads one JSON request on stdin, answers with JSON lines on stdout (the QML reads them):
+
+  {"cmd": "list"}
+    {"disks": [{"name", "size", "model", "table", "esp", "partitions", "free"}]}
+
+  {"cmd": "install", "disk", "mode": "erase"|"alongside"|"manual",
+   "root": "/dev/…", "esp": "/dev/…", "create": {"start", "end"},
+   "encrypt": true|false, "password": "…"}
+    {"progress": 0-100, "message"} … then {"done": true} or {"error": "…"}
+
+The disk the installer runs from is never a target, and the EFI partition is never formatted -
+only mounted. Anything else the request names is written to.
+"""
+
+import atexit
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import traceback
+
+MNT = "/mnt"
+SECTOR = 512
+MiB = 1024 ** 2
+GiB = 1024 ** 3
+MIN_FREE = 20 * GiB
+
+REQ = {}
+
+
+# --- talking ----------------------------------------------------------------------------------
+
+def say(progress, message):
+    print(json.dumps({"progress": progress, "message": message}), flush=True)
+
+
+def fail(message):
+    print(json.dumps({"error": message}), flush=True)
+    sys.exit(1)
+
+
+def run(*args):
+    """A command whose failure stops the installation"""
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = (result.stderr.strip() or result.stdout.strip() or
+                  "exit %d" % result.returncode).splitlines()[-1]
+        fail("%s: %s" % (args[0], detail))
+    return result.stdout
+
+
+def out(*args):
+    """A command whose failure is fine: its output, or nothing"""
+    result = subprocess.run(args, capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def visible(*args):
+    """A long command, its output going to the installer's log (stderr), not the JSON stream"""
+    result = subprocess.run(args, stdout=sys.stderr, stderr=sys.stderr)
+    if result.returncode != 0:
+        fail("%s failed" % args[0])
+
+
+# --- the machine ------------------------------------------------------------------------------
+
+def lsblk():
+    text = out("lsblk", "-J", "-b", "-o",
+               "NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINTS,PARTTYPENAME,TRAN,RM,MODEL")
+    try:
+        return {d["name"]: d for d in json.loads(text or "{}").get("blockdevices", [])}
+    except ValueError:
+        return {}
+
+
+def size_of(device):
+    name = os.path.basename(os.path.realpath(device))
+    try:
+        with open("/sys/class/block/%s/size" % name) as f:
+            return int(f.read()) * SECTOR
+    except (OSError, ValueError):
+        return 0
+
+
+def table_of(disk):
+    """(label, partitions with start/size in bytes)"""
+    try:
+        table = json.loads(out("sfdisk", "--json", disk))["partitiontable"]
+    except (ValueError, KeyError):
+        return "", []
+    parts = [{"name": p.get("node", ""),
+              "start": int(p.get("start", 0)) * SECTOR,
+              "size": int(p.get("size", 0)) * SECTOR}
+             for p in table.get("partitions", [])]
+    return table.get("label", ""), parts
+
+
+def free_regions(disk, parts):
+    """The gaps between the partitions, in bytes: [{start, end, size}]"""
+    try:
+        table = json.loads(out("sfdisk", "--json", disk))["partitiontable"]
+        first = int(table.get("firstlba", 2048)) * SECTOR
+        last = int(table.get("lastlba", 0)) * SECTOR
+    except (ValueError, KeyError):
+        first, last = 1 * MiB, size_of(disk) - 1 * MiB
+    if last <= first:
+        last = size_of(disk) - 1 * MiB
+    free, at = [], first
+    for p in sorted(parts, key=lambda p: p["start"]):
+        if p["start"] > at:
+            free.append({"start": at, "end": p["start"], "size": p["start"] - at})
+        at = max(at, p["start"] + p["size"])
+    if last > at:
+        free.append({"start": at, "end": last, "size": last - at})
+    return free
+
+
+def live_disks():
+    """The disk(s) the installer itself runs from"""
+    live = set()
+    devices = lsblk()
+    for name, dev in devices.items():
+        if dev.get("type") != "disk":
+            continue
+        mounts = [m for m in dev.get("mountpoints") or [] if m]
+        for child in dev.get("children") or []:
+            mounts += [m for m in child.get("mountpoints") or [] if m]
+        if any(m.startswith("/run/archiso") for m in mounts):
+            live.add("/dev/" + name)
+    return live
+
+
+def disk_of(device):
+    return out("lsblk", "-npo", "PKNAME", device).splitlines()[0].strip() if device else ""
+
+
+def disk_is_protected(disk):
+    """The installer's own medium, a USB or removable disk, or one with anything mounted"""
+    if not disk:
+        return True
+    if disk in live_disks():
+        return True
+    info = lsblk().get(os.path.basename(disk), {})
+    if info.get("rm") in (True, "1") or info.get("tran") == "usb":
+        return True
+    mounts = [m for m in info.get("mountpoints") or [] if m]
+    for child in info.get("children") or []:
+        mounts += [m for m in child.get("mountpoints") or [] if m]
+    return bool(mounts)
+
+
+def disks_data():
+    devices = lsblk()
+    disks = []
+    for name, dev in devices.items():
+        if dev.get("type") != "disk":
+            continue
+        disk = "/dev/" + name
+        if disk_is_protected(disk):
+            continue
+        label, parts = table_of(disk)
+        children = {"/dev/" + c["name"]: c for c in dev.get("children") or []}
+        partitions = []
+        for p in parts:
+            info = children.get(p["name"], {})
+            partitions.append({
+                "name": p["name"], "size": p["size"],
+                "fstype": info.get("fstype") or "", "label": info.get("label") or "",
+                "partlabel": info.get("partlabel") or "",
+                "mountpoints": [m for m in info.get("mountpoints") or [] if m],
+                "pttype": info.get("parttypename") or "",
+            })
+        esp = ""
+        for p in partitions:
+            if p["fstype"] == "vfat" and "EFI" in p["pttype"]:
+                esp = p["name"]
+                break
+        disks.append({"name": disk, "size": dev.get("size") or size_of(disk),
+                      "model": (dev.get("model") or "").strip(), "table": label,
+                      "esp": esp, "partitions": partitions,
+                      "free": free_regions(disk, parts)})
+    return disks
+
+
+def list_disks():
+    print(json.dumps({"uefi": os.path.isdir("/sys/firmware/efi"), "disks": disks_data()}), flush=True)
+
+
+# --- installing ------------------------------------------------------------------------------
+
+def partitions_of(disk):
+    parts = []
+    for line in out("lsblk", "-lnpo", "NAME,TYPE", disk).splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[-1] == "part":
+            parts.append(fields[0])
+    return parts
+
+
+def new_partition(disk, before):
+    for _ in range(40):
+        for name in partitions_of(disk):
+            if name not in before:
+                return name
+        time.sleep(0.5)
+    fail("the new partition couldn't be found")
+
+
+def create_in_free(disk, start, end):
+    before = set(partitions_of(disk))
+    first = start // MiB + 1
+    last = end // MiB
+    if last - first < MIN_FREE // MiB:
+        fail("that space is too small (20 GB at least)")
+    say(5, "Making the root partition")
+    run("parted", "-s", "-a", "optimal", disk, "unit", "MiB",
+        "mkpart", "taris", "btrfs", "%dMiB" % first, "%dMiB" % last)
+    subprocess.run(["partprobe", disk], capture_output=True)
+    return new_partition(disk, before)
+
+
+def check_keyring():
+    """Arch Linux's and TarisOS's keys in pacman's keyring, before anything is installed"""
+    keyring = "/etc/pacman.d/gnupg"
+    if not (os.path.exists(keyring + "/pubring.gpg") or os.path.exists(keyring + "/pubring.kbx")):
+        run("pacman-key", "--init")
+        run("pacman-key", "--populate", "archlinux")
+    subprocess.run(["pacman-key", "--populate", "taris"], capture_output=True)
+
+
+def clean_up():
+    subprocess.run(["umount", "-R", MNT], capture_output=True)
+    subprocess.run(["swapoff", "-a"], capture_output=True)
+    if os.path.exists("/dev/mapper/taris-root"):
+        subprocess.run(["cryptsetup", "close", "taris-root"], capture_output=True)
+
+
+def gpu_packages():
+    text = out("lspci", "-nn")
+    ids = "\n".join(l for l in text.splitlines() if re.search(r"\[(0300|0301|0302|0380)\]", l))
+    packages = []
+    if "[10de:" in ids:
+        packages += ["nvidia-open", "nvidia-utils", "lib32-nvidia-utils"]
+    if "[1002:" in ids:
+        packages += ["vulkan-radeon", "lib32-vulkan-radeon"]
+    if "[8086:" in ids:
+        packages += ["vulkan-intel", "lib32-vulkan-intel"]
+    if not re.search(r"\[(10de|1002|8086):", ids):
+        packages += ["vulkan-swrast"]
+    return packages
+
+
+def install():
+    disk = REQ.get("disk", "")
+    mode = REQ.get("mode", "")
+    root = REQ.get("root", "")
+    esp = REQ.get("esp", "")
+    uefi = os.path.isdir("/sys/firmware/efi")
+
+    if not disk or not os.path.exists(disk):
+        fail("no disk")
+    if disk_is_protected(disk):
+        fail("%s is the installer's own medium (or has something mounted): it can't be written to" % disk)
+    if mode not in ("erase", "alongside", "manual"):
+        fail("no installation mode")
+
+    clean_up()
+    atexit.register(clean_up)
+    os.makedirs(MNT, exist_ok=True)
+
+    say(2, "Checking the keys")
+    check_keyring()
+
+    if mode == "erase":
+        say(5, "Partitioning %s" % disk)
+        run("wipefs", "-a", disk)
+        run("parted", "-s", "-a", "optimal", disk, "mklabel", "gpt")
+        run("parted", "-s", "-a", "optimal", disk, "mkpart", "ESP", "fat32", "1MiB", "1025MiB")
+        run("parted", "-s", "-a", "optimal", disk, "set", "1", "esp", "on")
+        run("parted", "-s", "-a", "optimal", disk, "mkpart", "taris", "btrfs", "1025MiB", "100%")
+        subprocess.run(["partprobe", disk], capture_output=True)
+        parts = []
+        for _ in range(40):
+            parts = partitions_of(disk)
+            if len(parts) >= 2:
+                break
+            time.sleep(0.5)
+        if len(parts) < 2:
+            fail("the new partitions couldn't be read")
+        if uefi:
+            esp, root = parts[0], parts[1]
+        else:
+            root = parts[1]
+    elif mode == "alongside":
+        # A partition an earlier attempt made is used again rather than a second one added
+        root = REQ.get("root") or next(
+            (p for p in partitions_of(disk) if out("lsblk", "-dnro", "PARTLABEL", p) == "taris"), "")
+        if root:
+            say(5, "Using %s from an earlier attempt" % root)
+        else:
+            free = max(free_regions(disk, table_of(disk)[1]), key=lambda f: f["size"], default=None)
+            if not free or free["size"] < MIN_FREE:
+                fail("there's no free space of at least 20 GB on %s" % disk)
+            root = create_in_free(disk, free["start"], free["end"])
+        esp = REQ.get("esp") or next((d["esp"] for d in disks_data() if d["name"] == disk), "")
+        if uefi and not esp:
+            fail("no EFI partition on %s" % disk)
+    else:
+        create = REQ.get("create") or {}
+        if create.get("start") is not None and create.get("end") is not None:
+            root = create_in_free(disk, int(create["start"]), int(create["end"]))
+        if not root or not os.path.exists(root):
+            fail("no root partition")
+        if uefi and (not esp or not os.path.exists(esp)):
+            fail("no EFI partition")
+
+    if esp and out("blkid", "-s", "TYPE", "-o", "value", esp) != "vfat":
+        fail("%s is not an EFI partition" % esp)
+    if root == esp:
+        fail("the root and the EFI partition can't be the same")
+    if disk_is_protected(disk_of(root)):
+        fail("the root partition is on the installer's own medium")
+
+    target = root
+    if REQ.get("encrypt"):
+        password = (REQ.get("password") or "").encode()
+        if not password:
+            fail("no disk password")
+        say(8, "Encrypting %s" % root)
+        run("wipefs", "-a", root)
+        result = subprocess.run(["cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2",
+                                 "--key-file", "-", root], input=password, capture_output=True)
+        if result.returncode != 0:
+            fail("the disk couldn't be encrypted")
+        result = subprocess.run(["cryptsetup", "open", "--key-file", "-", root, "taris-root"],
+                                input=password, capture_output=True)
+        if result.returncode != 0:
+            fail("the disk couldn't be opened")
+        target = "/dev/mapper/taris-root"
+
+    say(12, "Making the filesystems")
+    if mode == "erase" and uefi:
+        run("mkfs.fat", "-F32", "-n", "TARIS_ESP", esp)
+    run("mkfs.btrfs", "-f", "-L", "taris-root", target)
+
+    say(16, "Making the subvolumes")
+    os.makedirs(MNT, exist_ok=True)
+    run("mount", target, MNT)
+    run("btrfs", "subvolume", "create", MNT + "/@")
+    run("btrfs", "subvolume", "create", MNT + "/@home")
+    run("umount", MNT)
+    run("mount", "-o", "compress=zstd:1,subvol=@", target, MNT)
+    os.makedirs(MNT + "/boot", exist_ok=True)
+    os.makedirs(MNT + "/home", exist_ok=True)
+    if esp:
+        run("mount", esp, MNT + "/boot")
+    run("mount", "-o", "compress=zstd:1,subvol=@home", target, MNT + "/home")
+
+    say(22, "Installing the system")
+    with open("/usr/share/taris/installer/packages") as f:
+        packages = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+    extra = gpu_packages()
+    if mode == "alongside":
+        extra.append("os-prober")
+    visible("pacstrap", "-P", MNT, *packages, *extra)
+    subprocess.run(["sh", "-c", "rm -rf %s/var/cache/pacman/pkg/*" % MNT], capture_output=True)
+
+    say(70, "Writing the settings")
+    write_config(target, esp, root)
+    say(75, "Configuring TarisOS")
+    configure(disk, uefi, mode)
+
+    say(92, "Recording the system as installed")
+    subprocess.run(["sync"])
+    run("umount", "-R", MNT)
+    run("mount", "-o", "subvolid=5", target, MNT)
+    run("btrfs", "subvolume", "snapshot", "-r", MNT + "/@", MNT + "/@factory")
+    run("umount", MNT)
+
+    say(100, "Done")
+    print(json.dumps({"done": True}), flush=True)
+
+
+def uuid(device):
+    value = out("blkid", "-s", "UUID", "-o", "value", device)
+    if not value:
+        fail("%s has no UUID" % device)
+    return value
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def write_config(target, esp, root):
+    root_uuid = uuid(target)
+    lines = ["# /etc/fstab: static file system information (TarisOS)",
+             "#",
+             "# <file system> <dir> <type> <options> <dump> <pass>",
+             "UUID=%s / btrfs rw,relatime,compress=zstd:1,subvol=@ 0 0" % root_uuid,
+             "UUID=%s /home btrfs rw,relatime,compress=zstd:1,subvol=@home 0 0" % root_uuid]
+    if esp:
+        lines.append("UUID=%s /boot vfat rw,relatime,fmask=0022,dmask=0022,codepage=437,"
+                     "iocharset=iso8859-1,shortname=mixed,errors=remount-ro 0 2" % uuid(esp))
+    write(MNT + "/etc/fstab", "\n".join(lines) + "\n")
+    write(MNT + "/etc/hostname", "tarisos\n")
+    write(MNT + "/etc/locale.conf", "LANG=en_US.UTF-8\n")
+    write(MNT + "/etc/vconsole.conf", "KEYMAP=us\nFONT=ter-132b\n")
+
+    os.makedirs(MNT + "/etc/mkinitcpio.conf.d", exist_ok=True)
+    os.makedirs(MNT + "/etc/default/grub.d", exist_ok=True)
+    os.makedirs(MNT + "/etc/taris", exist_ok=True)
+    write(MNT + "/etc/default/grub.d/taris-root.cfg", 'GRUB_CMDLINE_LINUX="rootflags=subvol=@"\n')
+    if os.path.exists("/dev/mapper/taris-root"):
+        partuuid = out("blkid", "-s", "PARTUUID", "-o", "value", root)
+        write(MNT + "/etc/mkinitcpio.conf.d/taris-00-root.conf",
+              "# TarisOS: the btrfs root, and the disk unlock (Plymouth's password prompt) before it's mounted\n"
+              "MODULES=(btrfs)\n"
+              "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block plymouth encrypt filesystems fsck)\n")
+        write(MNT + "/etc/default/grub.d/taris-crypt.cfg",
+              "# TarisOS: the encrypted root, unlocked by the initramfs (the Plymouth prompt)\n"
+              "GRUB_CMDLINE_LINUX_DEFAULT=\"${GRUB_CMDLINE_LINUX_DEFAULT} cryptdevice=PARTUUID=%s:root:allow-discards quiet splash\"\n" % partuuid)
+        write(MNT + "/etc/taris/encryption.keep",
+              "/etc/fstab\n/etc/crypttab\n/etc/machine-id\n/etc/default/grub.d/taris-root.cfg\n"
+              "/etc/default/grub.d/taris-crypt.cfg\n/etc/mkinitcpio.conf.d/taris-00-root.conf\n"
+              "/etc/plymouth/plymouthd.conf\n/etc/taris/encryption.keep\n")
+    else:
+        write(MNT + "/etc/mkinitcpio.conf.d/taris-00-root.conf",
+              "# TarisOS: the btrfs root\nMODULES=(btrfs)\n")
+
+    if REQ.get("mode") == "alongside":
+        write(MNT + "/etc/default/grub.d/taris-zz-dualboot.cfg",
+              "# TarisOS: the boot menu is shown (the other system is in it), with a few seconds to choose\n"
+              "GRUB_TIMEOUT=5\nGRUB_TIMEOUT_STYLE=menu\nGRUB_DISABLE_OS_PROBER=false\n")
+        write(MNT + "/etc/mkinitcpio.conf.d/taris-00-compression.conf",
+              "# TarisOS: the initramfs compressed harder than the default, as the EFI system partition it\n"
+              "# shares with the other system has little room\nCOMPRESSION=\"xz\"\n")
+
+    run("install", "-m644", "/usr/share/taris/installer/pacman.conf", MNT + "/etc/pacman.conf")
+    sync_dir = MNT + "/var/lib/pacman/sync"
+    if os.path.isdir(sync_dir):
+        for stale in os.listdir(sync_dir):
+            if stale.startswith("offline."):
+                os.remove(os.path.join(sync_dir, stale))
+
+
+def configure(disk, uefi, mode):
+    env = ["UEFI=" + ("yes" if uefi else "no"),
+           "ALONGSIDE=" + ("yes" if mode == "alongside" else "no"),
+           "DISK=" + disk,
+           "LUKS=" + ("yes" if os.path.exists("/dev/mapper/taris-root") else "no")]
+    with open("/usr/share/taris/installer/configure.sh") as f:
+        script = f.read()
+    result = subprocess.run(["arch-chroot", MNT, "env"] + env + ["/bin/bash", "-euo", "pipefail", "-s"],
+                            input=script.encode(), stdout=sys.stderr, stderr=sys.stderr)
+    if result.returncode != 0:
+        fail("configuring the system failed")
+
+
+def main():
+    global REQ
+    try:
+        REQ = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        fail("no request")
+    command = REQ.get("cmd")
+    if command == "list":
+        list_disks()
+    elif command == "reboot":
+        if os.geteuid() != 0:
+            fail("the installer must run as root")
+        subprocess.run(["systemctl", "reboot"])
+    elif command == "install":
+        if os.geteuid() != 0:
+            fail("the installer must run as root")
+        install()
+    else:
+        fail("unknown command")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as error:
+        traceback.print_exc(file=sys.stderr)
+        fail("%s: %s" % (type(error).__name__, error))

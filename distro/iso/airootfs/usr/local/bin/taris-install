@@ -169,6 +169,21 @@ secure_boot() {
 	return 1
 }
 
+# A disk with anything mounted, a USB disk, or a removable one is never an install target: the
+# installer's own medium (the USB stick the ISO is on) must never be written to
+disk_is_mounted() {
+	lsblk -nlo MOUNTPOINTS "$1" 2>/dev/null | grep -q '[^[:space:]]'
+}
+
+disk_is_protected() {
+	local disk=$1
+	disk_is_mounted "$disk" && return 0
+	[[ $(lsblk -dnro RM "$disk" 2>/dev/null) == 1 ]] && return 0
+	[[ $(lsblk -dnro TRAN "$disk" 2>/dev/null) == usb ]] && return 0
+	lsblk -nlo LABEL "$disk" 2>/dev/null | grep -qx TARISOS_PC && return 0
+	return 1
+}
+
 pick_disk() {
 	local -a items=()
 	local line name rest size model
@@ -180,14 +195,16 @@ pick_disk() {
 		case $name in
 		/dev/loop* | /dev/zram* | /dev/sr* | /dev/ram* | /dev/dm-* | /dev/mapper/*) continue ;;
 		esac
-		# Not the installer medium itself (the ISO's label: profiledef.sh's iso_label)
-		lsblk -nlo LABEL "$name" 2>/dev/null | grep -qx TARISOS_PC && continue
+		disk_is_protected "$name" && continue
 		items+=("$name" "$size  $model")
 	done < <(lsblk -dpno NAME,SIZE,MODEL 2>/dev/null)
 
-	((${#items[@]})) || die "No disks were found."
+	((${#items[@]})) || die "No disks were found that TarisOS can be installed on."
 	DISK=$(menu "Which disk should TarisOS be installed on?" "${items[@]}") || cancel
 	[[ -b $DISK ]] || die "$DISK isn't a disk."
+	if disk_is_protected "$DISK"; then
+		die "$DISK is the installer's own medium (or has something mounted): it can't be written to."
+	fi
 }
 
 partition_disk() {
@@ -402,6 +419,10 @@ KEEP
 MODULES=(btrfs)
 CONF
 	fi
+
+	# The installed system's pacman: the published repositories, not the ISO's own copies
+	install -m644 /usr/share/taris/installer/pacman.conf "$MNT/etc/pacman.conf"
+	rm -f "$MNT"/var/lib/pacman/sync/offline.*
 }
 
 # The graphics driver the machine's firmware has: Mesa covers Intel and AMD, NVIDIA needs its own
@@ -437,98 +458,10 @@ install_system() {
 }
 
 configure_system() {
-	arch-chroot "$MNT" env LUKS="$LUKS" UEFI="$UEFI" ALONGSIDE="$ALONGSIDE" DISK="$DISK" /bin/bash -euo pipefail -s <<'CHROOT'
-sed -i 's/^#\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
-locale-gen
-
-grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts || echo '127.0.1.1 tarisos.localdomain tarisos' >>/etc/hosts
-
-systemctl enable NetworkManager.service systemd-timesyncd.service power-profiles-daemon.service \
-    greetd.service bluetooth.service fstrim.timer
-systemctl disable systemd-networkd.service systemd-networkd.socket iwd.service sshd.service 2>/dev/null || true
-systemctl mask systemd-networkd-wait-online.service systemd-firstboot.service
-systemctl set-default graphical.target
-
-# No root password: the setup screen makes the first account, an administrator (sudo, wheel)
-passwd -l root || true
-pacman-key --populate taris >/dev/null 2>&1 || true
-
-# First boot: the setup screen (until it has made the first account); factory reset can come back
-mkdir -p /var/lib/taris /etc/taris
-touch /var/lib/taris/setup-pending /etc/taris/factory
-
-# The greeter's look before anyone has logged in: a new account's (the Taris theme, its
-# wallpaper). In a PID namespace of its own: applying a theme signals running apps to reload
-# theirs, which would reach the installer's.
-look=$(mktemp -d)
-unshare --pid --fork --mount-proc env -i PATH=/usr/bin HOME="$look" \
-    XDG_CONFIG_HOME="$look/.config" XDG_STATE_HOME="$look/.local/state" \
-    XDG_DATA_HOME="$look/.local/share" LANG=en_US.UTF-8 \
-    /usr/lib/taris/user-defaults >/dev/null 2>&1 || true
-mkdir -p /var/lib/taris/greeter/state/taris/wallpaper
-[[ -f $look/.local/state/taris/scheme.json ]] &&
-    install -m644 "$look/.local/state/taris/scheme.json" /var/lib/taris/greeter/state/taris/scheme.json
-echo /usr/share/backgrounds/taris/17.webp >/var/lib/taris/greeter/state/taris/wallpaper/path.txt
-rm -rf "$look"
-chown -R root:wheel /var/lib/taris/greeter
-chmod -R g+w /var/lib/taris/greeter
-find /var/lib/taris/greeter -type d -exec chmod 2775 {} +
-
-# Snapshots before every package change (taris-snapshot-*.hook), and the .snapshots subvolume
-snapper --no-dbus -c root create-config -t taris /
-
-# The apps from Flathub (the App Store)
-if command -v flatpak >/dev/null; then
-    flatpak remote-add --system --if-not-exists flathub \
-        https://dl.flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
-fi
-
-# The encrypted boot: TarisOS's boot screen and its password prompt
-if [[ $LUKS == yes ]] && command -v plymouth-set-default-theme >/dev/null; then
-    plymouth-set-default-theme taris
-fi
-
-# The initramfs with the settings written before this chroot, and GRUB
-# A shared EFI system partition can be small: in a dual boot only the default initramfs is made
-# (the fallback is for a disk moved to another machine)
-if [[ $ALONGSIDE == yes ]]; then
-    sed -i "s/^PRESETS=.*/PRESETS=('default')/" /etc/mkinitcpio.d/linux.preset
-    rm -f /boot/initramfs-linux-fallback.img
-fi
-mkinitcpio -P
-if [[ $UEFI == yes ]]; then
-    if ! grub-install --target=x86_64-efi --efi-directory=/boot --boot-directory=/boot \
-        --bootloader-id=TarisOS --recheck; then
-        # The firmware variables aren't writable here: the fallback file still boots
-        grub-install --target=x86_64-efi --efi-directory=/boot --boot-directory=/boot \
-            --bootloader-id=TarisOS --no-nvram --recheck
-    fi
-    # The firmware's fallback boot file: TarisOS's when it has the disk, left alone in a dual boot
-    # (it's the other system's)
-    if [[ $ALONGSIDE == no ]]; then
-        mkdir -p /boot/EFI/BOOT
-        cp -f /boot/EFI/TarisOS/grubx64.efi /boot/EFI/BOOT/BOOTX64.EFI
-    fi
-else
-    grub-install --target=i386-pc --boot-directory=/boot --recheck "$DISK"
-fi
-grub-mkconfig -o /boot/grub/grub.cfg
-
-# In a dual boot, GRUB first, so its menu (the other system included) is what starts
-if [[ $ALONGSIDE == yes ]]; then
-    order=$(efibootmgr | sed -n 's/^BootOrder: //p') || order=
-    entry=$(efibootmgr | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*\{0,1\} TarisOS.*/\1/p' | head -1) || entry=
-    if [[ -n $entry ]]; then
-        new=$entry
-        for e in ${order//,/ }; do
-            [[ $e == "$entry" ]] || new+=",$e"
-        done
-        efibootmgr -o "$new" >/dev/null ||
-            echo "The boot order couldn't be changed: choose TarisOS in the firmware's boot menu."
-    fi
-fi
-CHROOT
+	arch-chroot "$MNT" env LUKS="$LUKS" UEFI="$UEFI" ALONGSIDE="$ALONGSIDE" DISK="$DISK" \
+		/bin/bash -euo pipefail -s </usr/share/taris/installer/configure.sh
 }
+
 
 make_factory() {
 	sync

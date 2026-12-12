@@ -24,5 +24,7 @@ file_permissions=(
   ["/etc/shadow"]="0:0:400"
   ["/root"]="0:0:750"
   ["/root/.bash_profile"]="0:0:644"
+  ["/root/customize_airootfs.sh"]="0:0:755"
+  ["/usr/lib/taris/installer"]="0:0:755"
   ["/usr/local/bin/taris-install"]="0:0:755"
 )
