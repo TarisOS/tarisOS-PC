@@ -42,6 +42,18 @@ PageBase {
         onExited: chargeLimitFile.reload()
     }
 
+    // Finds which battery (if any) exposes the charge limit; a split parser, so each line arrives
+    // as it is read instead of the process's whole output being parsed as one
+    property Process _chargeLimitFind: Process {
+        id: chargeLimitFind
+
+        running: true
+        command: ["sh", "-c", 'for b in /sys/class/power_supply/BAT*; do [ -e "$b/charge_control_end_threshold" ] && { echo "$b/charge_control_end_threshold"; exit 0; }; done; exit 1']
+        stdout: SplitParser {
+            onRead: line => root.chargeLimitPath = line.trim()
+        }
+    }
+
     function actionName(action: var): string {
         const a = Array.isArray(action) ? action.join(" ") : String(action ?? "");
         if (a === "lock")
@@ -54,16 +66,6 @@ PageBase {
     }
 
     title: Tr.tr("Power")
-
-    Process {
-        id: chargeLimitFind
-
-        running: true
-        command: ["sh", "-c", 'for b in /sys/class/power_supply/BAT*; do [ -e "$b/charge_control_end_threshold" ] && { echo "$b/charge_control_end_threshold"; exit 0; }; done; exit 1']
-        stdout: SplitParser {
-            onRead: line => root.chargeLimitPath = line.trim()
-        }
-    }
 
     ColumnLayout {
         anchors.horizontalCenter: parent.horizontalCenter

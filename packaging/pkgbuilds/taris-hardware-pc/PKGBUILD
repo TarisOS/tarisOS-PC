@@ -11,7 +11,7 @@
 
 pkgname=taris-hardware-pc
 pkgver=1.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc='TarisOS PC: the hardware settings shared by x86_64 machines'
 arch=('x86_64')
 url='https://github.com/TarisOS/tarisOS-PC'
@@ -36,6 +36,7 @@ source=(
     'taris-initramfs.hook'
     'taris-grub.hook'
     '90-taris-battery.rules'
+    '90-taris-hwmon.rules'
     'regdom'
     'taris-regdom.service'
 )
@@ -46,6 +47,7 @@ sha256sums=(
     'SKIP'
     'SKIP'
     'SKIP'
+    '9237c7d970490f359279802a7b037d9e29fe59259029c648d9504997dfcc5c75'
     '193db0b33ad5ee5e457d64834fbfe53332e7f47fc06909f315dfa6db18de8b6e'
     '55fa0dbb27b3307a63afbda34f262bce832ce756b9c0d113c372408061471bb4'
 )
@@ -64,6 +66,9 @@ package() {
 
     # Battery charge thresholds (Settings > Power), where the machine's firmware exposes them
     install -Dm644 90-taris-battery.rules "$pkgdir/usr/lib/udev/rules.d/90-taris-battery.rules"
+
+    # Fan modes (the fans popout's Maximum switch), where the controller exposes one
+    install -Dm644 90-taris-hwmon.rules "$pkgdir/usr/lib/udev/rules.d/90-taris-hwmon.rules"
 
     # Wi-Fi's regulatory domain (the channels and power allowed) from the timezone, at boot and
     # after the setup screen sets it

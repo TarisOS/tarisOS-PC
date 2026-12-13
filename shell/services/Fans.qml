@@ -18,6 +18,8 @@ Singleton {
     readonly property string script: `${Quickshell.shellDir}/assets/fans.py`
     property bool present
     property bool control
+    property bool canMax // Whether a fan mode switch (pwmN_enable) is ours to write
+    property bool maxed // ...and every one of them is at maximum
     property list<var> fans: [] // Only replaced when the fans themselves change, so the panel isn't rebuilt every read
     property var rpms: ({}) // Live speeds by fan number
     property string fansShape
@@ -56,6 +58,13 @@ Singleton {
         all[String(n)] = Object.assign(config(n), values);
         adapter.fans = all;
         apply();
+    }
+
+    // Maximum or the firmware's own curve: all some controllers offer. Set straight away so the
+    // switch follows the click; the next reading confirms it (or puts it back if the write failed)
+    function setMax(on: bool): void {
+        maxed = on;
+        Quickshell.execDetached(["python3", "-I", script, "max", on ? "on" : "off"]);
     }
 
     function clampRpm(fan: var, rpm: real): int {
@@ -104,6 +113,8 @@ Singleton {
                     const data = JSON.parse(text);
                     root.present = data.present;
                     root.control = data.control;
+                    root.canMax = data.max?.available === true;
+                    root.maxed = data.max?.on === true;
                     const f = data.fans ?? [];
                     const shape = JSON.stringify(f.map(x => [x.n, x.label, x.min, x.max, x.writable]));
                     if (shape !== root.fansShape) {

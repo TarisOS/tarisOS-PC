@@ -44,13 +44,22 @@ ColumnLayout {
         font: Tokens.font.body.builders.medium.weight(Font.Medium).build()
     }
 
-    StyledText {
+    RowLayout {
         Layout.fillWidth: true
         Layout.rightMargin: Tokens.padding.extraSmall
-        visible: !Fans.present || !Fans.control
-        wrapMode: Text.WordWrap
-        color: Colours.palette.m3onSurfaceVariant
-        text: !Fans.present ? Tr.tr("No fan controller found") : Tr.tr("Read-only: this account can't set the fan speeds")
+        visible: Fans.canMax
+        spacing: Tokens.spacing.medium
+
+        StyledText {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: Tr.tr("Maximum speed")
+        }
+
+        StyledSwitch {
+            checked: Fans.maxed
+            onToggled: Fans.setMax(checked)
+        }
     }
 
     Repeater {
@@ -61,6 +70,8 @@ ColumnLayout {
 
             required property var modelData
             readonly property var cfg: Fans.config(modelData.n)
+            // Nothing to offer a fan the shell can't set the speed of: only the mode switch (if any) applies
+            readonly property bool adjustable: Fans.control && modelData.writable
 
             Layout.fillWidth: true
             Layout.topMargin: Tokens.spacing.small
@@ -90,6 +101,7 @@ ColumnLayout {
 
             RowLayout {
                 Layout.fillWidth: true
+                visible: fan.adjustable
                 spacing: Tokens.spacing.small
 
                 Repeater {
@@ -104,7 +116,6 @@ ColumnLayout {
                         required property var modelData
 
                         Layout.fillWidth: true
-                        disabled: !Fans.control || !fan.modelData.writable
                         type: TextButton.Tonal
                         isToggle: true
                         checked: fan.cfg.mode === modelData.mode

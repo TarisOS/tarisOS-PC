@@ -1,0 +1,14 @@
+diff -ruN a/library/evdi_lib.c b/library/evdi_lib.c
+--- a/library/evdi_lib.c
++++ b/library/evdi_lib.c
+@@ -639,6 +639,10 @@
+ // deprecated, use evdi_open_attached_to_fixed
+ evdi_handle evdi_open_attached_to(const char *sysfs_parent_device)
+ {
++	// Taris: NULL asks for any evdi device (evdi_open_attached_to_fixed handles it); the
++	// deprecated wrapper passed it to strlen() first, so it crashed instead
++	if (sysfs_parent_device == NULL)
++		return evdi_open_attached_to_fixed(NULL, 0);
+ 	return evdi_open_attached_to_fixed(sysfs_parent_device, strlen(sysfs_parent_device));
+ }
+ 

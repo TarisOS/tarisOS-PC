@@ -1,0 +1,7 @@
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Fan modes (the fans popout's Maximum switch): HP's firmware exposes a mode switch (pwmN_enable)
+# on machines whose fans it will not let software set the speed of. Let the wheel group flip it
+# between automatic and maximum; only the mode file becomes writable, the duty cycle stays root's.
+ACTION=="add|change", SUBSYSTEM=="hwmon", ATTR{name}=="hp", RUN+="/usr/bin/sh -c 'for f in /sys%p/pwm*_enable; do [ -e $$f ] && chgrp wheel $$f && chmod g+w $$f; done; true'"
