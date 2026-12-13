@@ -11,7 +11,7 @@
 _pkgname=quickshell
 pkgname=quickshell-taris
 pkgver=0.3.2.r11.g9b0f339
-pkgrel=1
+pkgrel=2
 pkgdesc='Quickshell (git) in /opt, used by the TarisOS shell'
 arch=(x86_64 aarch64)
 url='https://git.outfoxxed.me/quickshell/quickshell'
@@ -46,9 +46,11 @@ makedepends=(
 )
 source=("$_pkgname::git+$url.git"
         'taris-volume.patch'
+        'taris-idle-monitor.patch'
         'NOTICE')
 sha256sums=('SKIP'
             'b4c8b2d65aa6a98759a376e68e9e5c7884b3e96ceab18d3320effd5fe6792e91'
+            '2f8159cfef383d184f844a03b9cb6e1c69687eaa7c359df0fa17d5c54d094aad'
             '2575ecb7ece53e826612340250a41ff4a7e30a063b515e075babf875eddf266c')
 
 # makepkg's own git downloader (/usr/share/makepkg/source/git.sh, pacman 7.1) with the mirror tried
@@ -112,9 +114,21 @@ pkgver() {
     | sed -E 's/^[^0-9]*//;s/([^-]*-g)/r\1/;s/-/./g'
 }
 
+# Each patch: skipped once Quickshell has it, applied while it fits, and the build stops if
+# neither (the patch has to be brought up to date)
 prepare() {
   cd "$_pkgname"
-  patch -Np1 -i ../taris-volume.patch
+  local p
+  for p in ../taris-*.patch; do
+    if patch -p1 -R -f -s --dry-run <"$p" >/dev/null 2>&1; then
+      msg2 "Quickshell already has ${p#../}"
+    elif patch -p1 -N -f -s --dry-run <"$p" >/dev/null 2>&1; then
+      patch -p1 -N -f -s <"$p"
+    else
+      error "${p#../} doesn't apply to this Quickshell"
+      return 1
+    fi
+  done
 }
 
 build() {

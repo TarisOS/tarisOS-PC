@@ -9,7 +9,7 @@ local home = os.getenv("HOME")
 local qs = "taris-qs -c taris"
 
 -- Panels animate themselves
-hl.layer_rule({ match = { namespace = "taris-(border-exclusion|area-picker|overview|agent)" }, no_anim = true })
+hl.layer_rule({ match = { namespace = "taris-(border-exclusion|area-picker|overview|agent|titlebars)" }, no_anim = true })
 hl.layer_rule({ match = { namespace = "taris-(drawers|background)" }, animation = "fade" })
 
 -- Shell shortcuts
@@ -174,7 +174,8 @@ local function toggle_space(s, start)
 end
 function _G.taris_music()
   local ok, err = pcall(toggle_space, spaces[1], function()
-    hl.dispatch(hl.dsp.exec_cmd("taris-music"))
+    -- In a scope of its own, as every app (run-app)
+    hl.dispatch(hl.dsp.exec_cmd("/usr/lib/taris/run-app taris-music"))
   end)
   if not ok then log_error("taris_music", err) end
 end
@@ -268,6 +269,11 @@ if style.columns == "1" then
 end
 if style.floatnew == "1" then
   hl.window_rule({ match = { class = ".*" }, float = true })
+  -- Except the music player and the agent, tiled on their workspaces (spaces, above): this rule
+  -- comes later, so it won over theirs
+  for _, s in ipairs(spaces) do
+    hl.window_rule({ match = s.match, tile = true })
+  end
   -- A floating window opens at the size it asks for: a viewer at its picture's or video's full
   -- size, a dialog at its saved one, often most of the screen. Larger than 65% x 70% of the
   -- screen, it opens at that size, centred, as SUPER + T does; it can still be made larger by hand

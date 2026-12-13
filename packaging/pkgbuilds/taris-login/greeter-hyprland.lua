@@ -5,7 +5,8 @@
 -- greeter, or the setup screen on first boot (/usr/lib/taris/greeter-session). It quits when they
 -- have started someone's session.
 
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 2 })
+-- 1.5: a 1080p laptop panel at scale 1 is too small, at 2 everything was twice the size
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1.5 })
 
 hl.env("XDG_CURRENT_DESKTOP", "Hyprland")
 hl.env("XDG_SESSION_TYPE", "wayland")

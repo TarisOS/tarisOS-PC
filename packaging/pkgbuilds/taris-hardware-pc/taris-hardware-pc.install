@@ -1,0 +1,20 @@
+# Copyright (C) 2026 George Dobreff ("Witcher") and contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# systemd-oomd now rather than from the next boot (its links start it at every boot). systemd's own
+# reload hook comes after the install scripts, so reload first: oomd reads which cgroups to watch
+# (user@.service's 50-taris-oomd.conf) when it starts. Not in a chroot, where nothing runs.
+oomd_on() {
+    if ! systemd-detect-virt -q --chroot; then
+        systemctl daemon-reload
+        systemctl start systemd-oomd.socket systemd-oomd.service || true
+    fi
+}
+
+post_install() {
+    oomd_on
+}
+
+post_upgrade() {
+    oomd_on
+}

@@ -36,3 +36,28 @@ if [[ -f $HOME/.face ]]; then
 else
 	rm -f "$g/faces/$USER"
 fi
+
+# The main display, so the greeter's prompt is on the same screen as the session's (the greeter
+# runs as its own user and can't read home folders)
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}/taris/shell.json"
+if [[ -f $cfg ]]; then
+	main=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("general", {}).get("mainDisplay", ""))' "$cfg" 2>/dev/null) || main=""
+	if [[ -n $main ]]; then
+		mkdir -p "$g/config/taris"
+		python3 -I - "$g/config/taris/shell.json" "$main" <<'PY'
+import json, os, sys
+
+path, main = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as file:
+        settings = json.load(file)
+except (OSError, ValueError):
+    settings = {}
+settings.setdefault("general", {})["mainDisplay"] = main
+with open(path + ".new", "w") as file:
+    json.dump(settings, file, indent=4)
+    file.write("\n")
+os.replace(path + ".new", path)
+PY
+	fi
+fi

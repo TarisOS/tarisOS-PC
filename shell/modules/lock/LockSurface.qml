@@ -19,8 +19,8 @@ WlSessionLockSurface {
 
     readonly property alias unlocking: unlockAnim.running
     // The lock's own layout on the main display only (Settings > Displays); the others show their
-    // wallpaper, blurred, with the logo. The greeter keeps it on every display.
-    readonly property bool showLayout: pam.greeter || screen?.name === Screens.mainName
+    // wallpaper, blurred, with the logo. The greeter's main display is the session's (greeter-sync).
+    readonly property bool showLayout: screen?.name === Screens.mainName
 
     contentItem.Config.screen: Screens.configOf(screen.name)
     contentItem.Tokens.screen: Screens.configOf(screen.name)

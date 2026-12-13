@@ -3,7 +3,9 @@
 
 pragma Singleton
 
+import QtQml
 import Quickshell
+import Taris
 
 // Apps installed on first use (taris-desktop's taris-install-*.desktop entries, which install the
 // app and open it): shown greyed out in the launcher and the dock until the app is installed, then
@@ -11,6 +13,14 @@ import Quickshell
 // that shows, or none the launcher shows (taris-shell's: NordVPN's own is only its login link
 // handler, and KDE Connect opens in the shell rather than in KDE's app).
 Singleton {
+    id: root
+
+    // DesktopEntries.applications is constant, and its model only changes when an entry that shows
+    // is added or removed: for an app whose own entry is NoDisplay (NordVPN's), installing it left
+    // every lookup stale. applicationsChanged is sent after every rescan, so count the rescans and
+    // touch this from the lookups.
+    property int revision: 0
+
     // The stand-in's entry id -> the ids the installed app's entry can have (VSCodium's `codium`;
     // VS Code's, which TarisOS installed before it: `com.microsoft.VSCode` or `code`)
     readonly property var apps: ({
@@ -50,7 +60,7 @@ Singleton {
     // The installed app's entry for a stand-in's id (null until it's installed): TarisOS's entry
     // for it where it has one (NordVPN's own only handles its login links)
     function installedFor(id: string): var {
-        DesktopEntries.applications.values; // Again when apps are installed or removed
+        root.revision; // Again when apps are installed or removed
         for (const real of apps[id] ?? []) {
             const entry = DesktopEntries.byId(real);
             if (entry) {
@@ -63,12 +73,24 @@ Singleton {
 
     // A front whose package isn't installed
     function missing(entry: var): bool {
-        DesktopEntries.applications.values; // Again when apps are installed or removed
+        root.revision; // Again when apps are installed or removed
         const own = entry ? fronts[entry.id] : undefined;
         return own !== undefined && DesktopEntries.byId(own) === null;
     }
 
     function hidden(entry: var): bool {
         return (isPlaceholder(entry) && installedFor(entry.id) !== null) || missing(entry);
+    }
+
+    Connections {
+        function onApplicationsChanged(): void {
+            root.revision++;
+            // The icons of what was just installed (its own, its tray's, its notifications') are
+            // read again instead of staying missing until the shell restarts
+            CUtils.purgeIconCache();
+            CUtils.purgeImageCache();
+        }
+
+        target: DesktopEntries
     }
 }

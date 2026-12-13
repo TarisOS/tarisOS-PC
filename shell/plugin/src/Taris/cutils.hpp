@@ -33,6 +33,8 @@ public:
 
     // Qt reads the icon theme once, at startup: set it again when the account changes it
     Q_INVOKABLE static void setIconTheme(const QString& name);
+    // Drops what Qt found in the icon theme, so icons installed since are found again
+    Q_INVOKABLE static void purgeIconCache();
     // Drops the images no item shows any more, so they are read again when next shown
     Q_INVOKABLE static void purgeImageCache();
 

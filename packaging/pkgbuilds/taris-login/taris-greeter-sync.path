@@ -7,6 +7,7 @@ Description=Watch this account's look for the greeter
 [Path]
 PathChanged=%h/.local/state/taris/scheme.json
 PathChanged=%h/.local/state/taris/wallpaper/path.txt
+PathChanged=%h/.config/taris/shell.json
 PathChanged=%h/.face
 Unit=taris-greeter-sync.service
 

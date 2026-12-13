@@ -200,7 +200,7 @@ Singleton {
     function openTrash(): void {
         // trash:/// has no handler of its own (xdg-open hands it to the browser), so it goes to
         // whatever opens folders
-        Quickshell.execDetached(["sh", "-c", 'app=$(xdg-mime query default inode/directory 2>/dev/null); if [ -n "$app" ] && command -v gtk-launch >/dev/null; then exec gtk-launch "${app%.desktop}" trash:///; fi; for fm in nautilus thunar nemo dolphin; do command -v "$fm" >/dev/null && exec "$fm" trash:///; done; exec gio open trash:///']);
+        Quickshell.execDetached([Paths.runApp, "sh", "-c", 'app=$(xdg-mime query default inode/directory 2>/dev/null); if [ -n "$app" ] && command -v gtk-launch >/dev/null; then exec gtk-launch "${app%.desktop}" trash:///; fi; for fm in nautilus thunar nemo dolphin; do command -v "$fm" >/dev/null && exec "$fm" trash:///; done; exec gio open trash:///']);
     }
 
     function emptyTrash(): void {
@@ -214,13 +214,38 @@ Singleton {
         return OnDemand.missing(entry) ? null : entry;
     }
 
+    // Chromium names a web app's window after its address (chrome-<host>_<path>-Default, as
+    // assets/stash.py makes it), which is no desktop entry's id: the account's web app is found by
+    // the address its launcher opens.
+    function webappEntry(cls: string): var {
+        if (!cls.startsWith("chrome-"))
+            return null;
+        for (const entry of DesktopEntries.applications.values) {
+            const command = entry.command ?? [];
+            if (command.length === 2 && command[0].endsWith("launch-webapp.sh") && webappClass(command[1]) === cls)
+                return entry;
+        }
+        return null;
+    }
+
+    function webappClass(url: string): string {
+        const rest = url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+        const slash = rest.indexOf("/");
+        const host = slash < 0 ? rest : rest.slice(0, slash);
+        const path = slash < 0 ? "" : rest.slice(slash);
+        return `chrome-${host}_${path.replace(/\//g, "_")}-Default`;
+    }
+
     function entryForToplevel(toplevel: var): var {
         const ipc = toplevel?.lastIpcObject;
         // The agent workspace's window is no app's: SUPER + A shows it
         if (ipc?.pid === Quickshell.processId)
             return ipc.title === Hypr.agentWindowTitle ? null : DesktopEntries.byId(settingsId);
         const cls = ipc?.class ?? "";
-        return cls ? DesktopEntries.heuristicLookup(cls) : null;
+        if (!cls)
+            return null;
+        // A Chromium window whose web app isn't known is still Chromium's, so it stays reachable
+        return DesktopEntries.heuristicLookup(cls) ?? webappEntry(cls) ?? (cls.startsWith("chrome-") ? DesktopEntries.byId("chromium") : null);
     }
 
     // Running with no window showing (Steam, its window closed until it's quit)
@@ -230,7 +255,7 @@ Singleton {
 
     // Steam's own launcher: it hands the argument to the Steam running already
     function steamCommand(arg: string): void {
-        Quickshell.execDetached(["steam", arg]);
+        Quickshell.execDetached([Paths.runApp, "steam", arg]);
     }
 
     function windowsFor(entry: DesktopEntry): list<var> {

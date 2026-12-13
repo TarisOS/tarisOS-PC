@@ -82,6 +82,13 @@ void CUtils::setIconTheme(const QString& name) {
     QIcon::setThemeName(name);
 }
 
+void CUtils::purgeIconCache() {
+    // QIconLoader keeps a theme's contents for the process's life: setting the search paths again
+    // drops them (Qt's setThemeName does nothing for the same name), so an icon installed with
+    // an app is found the next time it's asked for.
+    QIcon::setThemeSearchPaths(QIcon::themeSearchPaths());
+}
+
 void CUtils::purgeImageCache() {
     QQuickPixmap::purgeCache();
 }

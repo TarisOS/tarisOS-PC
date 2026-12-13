@@ -87,6 +87,42 @@ for qml in /usr/lib/qt6/qml /usr/lib64/qt6/qml; do
   [[ -L $link ]] && sudo rm -f "$link"
 done
 
+# SiliconMotion SM77x USB display adapters (vendored in packaging/smidriver/ from the Witcher's
+# Tweaks): the driver runs on the evdi kernel module (dkms), and a preloaded shim keeps it from
+# crashing against upstream libevdi (packaging/smidriver/evdi-nullfix.c). Any step failing leaves
+# the rest of the install be.
+install_smi_driver() {
+  local kernel_pkg build
+  kernel_pkg=$(pacman -Qqo "/usr/lib/modules/$(uname -r)" 2>/dev/null | head -1)
+  [[ -n $kernel_pkg ]] || { echo "SMI driver: can't tell which package owns the running kernel" >&2; return 1; }
+
+  sudo pacman -S --needed dkms "$kernel_pkg-headers" libdrm python-setuptools gcc || return 1
+  build_install evdi-dkms || return 1
+
+  if [[ -x /opt/siliconmotion/SMIUSBDisplayManager ]]; then
+    echo "==> SiliconMotion driver is already installed, skipping."
+  else
+    # Its installer copies its files by relative path, so it runs from its own folder
+    sudo bash -c 'cd "$1" && ./install.sh install' _ "$packaging/smidriver/driver" || return 1
+  fi
+
+  build=$(mktemp -d)
+  gcc -shared -fPIC -O2 -o "$build/libevdi-nullfix.so" "$packaging/smidriver/evdi-nullfix.c" -levdi || { rm -rf "$build"; return 1; }
+  sudo install -D -m 755 "$build/libevdi-nullfix.so" /usr/local/lib/libevdi-nullfix.so
+  sudo install -D -m 644 "$packaging/smidriver/nullfix.conf" /etc/systemd/system/smiusbdisplay.service.d/nullfix.conf
+  sudo systemctl daemon-reload
+  rm -rf "$build"
+
+  # The driver's udev rule starts it when an adapter is plugged in; one already plugged in starts now
+  if grep -qsx 090c /sys/bus/usb/devices/*/idVendor; then
+    sudo systemctl reset-failed smiusbdisplay 2>/dev/null || true
+    sudo systemctl restart smiusbdisplay
+  else
+    echo "==> SMI driver installed; plug the adapter in to start it (reboot if its monitors don't come up)."
+  fi
+}
+install_smi_driver || echo "warning: the SMI USB display driver could not be set up (see above); the rest of TarisOS is fine" >&2
+
 # Hyprland and the desktop's packages; then TarisOS's desktop settings (taris-desktop: the
 # Hyprland config in /usr/share/taris, the portal's file picker, the title bar plugin built by its
 # pacman hook), Chromium's (taris-chromium) and the wallpapers (taris-wallpapers)

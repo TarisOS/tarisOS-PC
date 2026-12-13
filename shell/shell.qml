@@ -6,11 +6,15 @@
 //@ pragma DefaultEnv QS_DROP_EXPENSIVE_FONTS=1
 //@ pragma DefaultEnv QSG_RENDER_LOOP=threaded
 //@ pragma DefaultEnv QT_QUICK_FLICKABLE_WHEEL_DECELERATION=10000
+// A fractional monitor scale (125%, 150%...) is drawn at the next whole factor: Qt shows a frame
+// at scale 1 before it hears the fractional one, which is blurry
+//@ pragma DefaultEnv QT_SCALE_FACTOR_ROUNDING_POLICY=Ceil
 
 import "modules"
 import "modules/drawers"
 import "modules/background"
 import "modules/areapicker"
+import "modules/bluetooth"
 import "modules/lock"
 import "modules/overview"
 import "modules/polkit"
@@ -46,6 +50,7 @@ ShellRoot {
     FloatingControls {}
     BatteryMonitor {}
     Polkit {}
+    BluetoothPrompt {}
     StashNotice {}
     Keybinds {}
     EmojiPicker {}

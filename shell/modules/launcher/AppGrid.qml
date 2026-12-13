@@ -12,8 +12,8 @@ import qs.components
 import qs.components.containers
 import qs.components.controls
 import qs.services
-import qs.modules.launcher.services
 import qs.utils
+import qs.modules.launcher.services
 
 // App drawer: apps as a grid of icons, filtered by the search text. Drag one to the dock to pin it.
 // Right click for its menu, as in the Witcher's Tweaks app drawer: Open, Keep in Dock, Open at
@@ -257,6 +257,22 @@ GridView {
         attachTo: root
         items: menuItems.instances
         active: null
+    }
+
+    // Kept between openings (the launcher is): each opens at the top with the first app picked, as
+    // a new one did, and a menu left open closes with the launcher
+    Connections {
+        function onLauncherChanged(): void {
+            if (root.screenState.launcher) {
+                root.currentIndex = 0;
+                root.keyboardPicked = false;
+                root.positionViewAtBeginning();
+            } else {
+                appMenu.expanded = false;
+            }
+        }
+
+        target: root.screenState
     }
 
     // Momentum scrolling for wheels and touchpads

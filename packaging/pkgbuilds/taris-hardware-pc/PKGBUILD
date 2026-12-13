@@ -11,7 +11,7 @@
 
 pkgname=taris-hardware-pc
 pkgver=1.0.0
-pkgrel=2
+pkgrel=7
 pkgdesc='TarisOS PC: the hardware settings shared by x86_64 machines'
 arch=('x86_64')
 url='https://github.com/TarisOS/tarisOS-PC'
@@ -27,7 +27,12 @@ depends=(
     'polkit'
     'iw'
     'wireless-regdb'
+
+    # Spatial audio: WirePlumber runs it, libmysofa has the head (HRTF) it virtualizes with
+    'wireplumber'
+    'libmysofa'
 )
+install=taris-hardware-pc.install
 backup=('etc/default/grub.d/taris.cfg')
 source=(
     'zram.conf'
@@ -39,18 +44,28 @@ source=(
     '90-taris-hwmon.rules'
     'regdom'
     'taris-regdom.service'
+    '50-taris-oomd.conf'
+    'spatial-audio.lua'
+    '99-taris-spatial-audio.conf'
+    '50-taris-audit.conf'
+    '50-taris-power.conf'
+    '80-taris.preset'
 )
-sha256sums=(
-    '21191ad009c51717dee5051b38faf2fcbab116be6b36783a84e449530e3af64a'
-    'SKIP'
-    'SKIP'
-    'SKIP'
-    'SKIP'
-    'SKIP'
-    '9237c7d970490f359279802a7b037d9e29fe59259029c648d9504997dfcc5c75'
-    '193db0b33ad5ee5e457d64834fbfe53332e7f47fc06909f315dfa6db18de8b6e'
-    '55fa0dbb27b3307a63afbda34f262bce832ce756b9c0d113c372408061471bb4'
-)
+sha256sums=('21191ad009c51717dee5051b38faf2fcbab116be6b36783a84e449530e3af64a'
+            '4308ce92ac08a3bd1ceb1248eed0031d182c0bf755f958071e644c30513a1b43'
+            '228598905776948cb49db87193277a372bbc0a549110f79165b4db5dbdb16d39'
+            '5156b999fb6341de88b6761186cc2653b1174df04f99989609446aae88997516'
+            'b8301b5f8ba21adc8b0abbcc9e358eeb6d3df73ffcabb8d4111820d30b306240'
+            '370156b778fc445b2f473aae893b3530e08b64dfecc96f5d6c0c5259b45af65b'
+            '9237c7d970490f359279802a7b037d9e29fe59259029c648d9504997dfcc5c75'
+            '193db0b33ad5ee5e457d64834fbfe53332e7f47fc06909f315dfa6db18de8b6e'
+            '55fa0dbb27b3307a63afbda34f262bce832ce756b9c0d113c372408061471bb4'
+            '587f5fa3128fc83ce52c1944ab2e80f37ab98d2f275e063db18d9dbc21929d12'
+            '294d0bb95201e7c33ffa9b325534d082bc8faa66596a4862e0fc4c2e7510061d'
+            '5cc3c8f36acffe491345b69ec42e6a866de1bbc4b600148aba26718420f64c63'
+            'eb89233a9f383fe1d62e4ea67e2355102ae80c673158c514193baacb8dbcdb48'
+            '89c90add10d90f9af95e5e11d066375addc33991e871efa9b373d2044fcd5e93'
+            'fe36577c0dc5a1f7556d78bba16c7ced051e5a7a2d9b721a2d2cdb98d2134c70')
 
 package() {
     # Compressed swap in RAM
@@ -76,4 +91,25 @@ package() {
     install -Dm644 taris-regdom.service "$pkgdir/usr/lib/systemd/system/taris-regdom.service"
     install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
     ln -s ../taris-regdom.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/taris-regdom.service"
+
+    # Spatial audio: crosstalk cancellation on the speakers, virtual speakers on headphones; the
+    # setting is the Audio page's (wpctl settings --save taris.spatial-audio true|false)
+    install -Dm644 spatial-audio.lua "$pkgdir/usr/share/wireplumber/scripts/taris/spatial-audio.lua"
+    install -Dm644 99-taris-spatial-audio.conf -t "$pkgdir/usr/share/wireplumber/wireplumber.conf.d"
+
+    # Power: real-time threads without full boost and no proactive compaction (systemd's sysctl
+    # settings apply these at every boot); no kernel auditing for journald
+    install -Dm644 50-taris-power.conf -t "$pkgdir/usr/lib/sysctl.d"
+    install -Dm644 50-taris-audit.conf -t "$pkgdir/usr/lib/systemd/journald.conf.d"
+
+    # NetworkManager alone manages the network: systemd-networkd stays off, whatever a first
+    # boot's presets would turn on
+    install -Dm644 80-taris.preset -t "$pkgdir/usr/lib/systemd/system-preset"
+
+    # An app that fills the memory is stopped before the desktop freezes (systemd-oomd watches
+    # the account's apps, in their own scopes from run-app)
+    install -Dm644 50-taris-oomd.conf "$pkgdir/usr/lib/systemd/system/user@.service.d/50-taris-oomd.conf"
+    install -d "$pkgdir/usr/lib/systemd/system/sockets.target.wants"
+    ln -s ../systemd-oomd.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/systemd-oomd.service"
+    ln -s ../systemd-oomd.socket "$pkgdir/usr/lib/systemd/system/sockets.target.wants/systemd-oomd.socket"
 }

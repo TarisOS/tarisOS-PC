@@ -4,6 +4,9 @@
 //@ pragma Env QS_NO_RELOAD_POPUP=1
 //@ pragma DefaultEnv QS_DROP_EXPENSIVE_FONTS=1
 //@ pragma DefaultEnv QSG_RENDER_LOOP=threaded
+// A fractional monitor scale (150% here) is drawn at the next whole factor: Qt shows a frame at
+// scale 1 before it hears the fractional one, which is blurry
+//@ pragma DefaultEnv QT_SCALE_FACTOR_ROUNDING_POLICY=Ceil
 
 pragma ComponentBehavior: Bound
 
