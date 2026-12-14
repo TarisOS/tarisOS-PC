@@ -162,6 +162,9 @@ Scope {
       if (!c.floating || c.fullscreen || !c.workspace || c.workspace.id < 0 || shown[c.monitor] !== c.workspace.id) continue
       // Dialogs opened like the settings (hypr-taris.lua's dialog rules) get no buttons
       if (/^xdg-desktop-portal-gtk$/.test(c.class) || /^(Open (File|Files|Folder)|Select (a File|Folder|Directory)|Save (File|As|Image|Image As)|Choose (a )?File)(…|\.\.\.)?$/.test(c.title)) continue
+      // Menus, dropdowns and tooltips of X11 apps are windows of their own too (Steam's are):
+      // small ones get no window buttons
+      if (c.xwayland && (c.size[0] < 480 || c.size[1] < 360)) continue
       info[addressKey(c.address)] = { x: c.at[0], y: c.at[1], w: c.size[0], h: c.size[1], history: c.focusHistoryID }
     }
     var next = JSON.stringify(info)

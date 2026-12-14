@@ -8,7 +8,7 @@
 
 pkgname=taris-shell
 pkgver=1.0.0
-pkgrel=30
+pkgrel=32
 pkgdesc='The TarisOS desktop shell'
 arch=('x86_64')
 url='https://github.com/TarisOS/tarisOS-PC'

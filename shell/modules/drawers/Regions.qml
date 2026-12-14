@@ -50,6 +50,14 @@ Region {
         intersection: Intersection.Subtract
     }
 
+    // The launcher takes every click while it is open, so a click away from it closes it
+    // (Interactions) instead of going to the window under the pointer
+    Region {
+        width: root.win.screenState.launcher ? root.win.width : 0
+        height: root.win.screenState.launcher ? root.win.height : 0
+        intersection: Intersection.Subtract
+    }
+
     // So does a dialog (Settings, the Store, the file picker, the terminal): nothing behind it can
     // be clicked while it's open, and a click outside it closes it (ContentWindow)
     Region {
