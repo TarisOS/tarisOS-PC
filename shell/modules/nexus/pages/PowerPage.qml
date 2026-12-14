@@ -189,20 +189,19 @@ PageBase {
             last: true
             icon: "laptop_mac"
             label: Tr.tr("When closed")
-            options: [
-                {
-                    value: "stash",
-                    label: Tr.tr("Stash")
-                },
-                {
-                    value: "sleep",
-                    label: Tr.tr("Sleep")
-                },
-                {
-                    value: "nothing",
-                    label: Tr.tr("Do nothing")
-                }
-            ]
+            options: (SessionManager.hibernateAvailable ? [{
+                        value: "hibernate",
+                        label: Tr.tr("Hibernate")
+                    }] : []).concat([
+                        {
+                            value: "sleep",
+                            label: Tr.tr("Sleep")
+                        },
+                        {
+                            value: "nothing",
+                            label: Tr.tr("Do nothing")
+                        }
+                    ])
             current: GlobalConfig.general.lidAction
             onChosen: v => GlobalConfig.general.lidAction = v
         }

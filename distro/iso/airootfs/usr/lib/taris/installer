@@ -7,15 +7,26 @@
 Reads one JSON request on stdin, answers with JSON lines on stdout (the QML reads them):
 
   {"cmd": "list"}
-    {"disks": [{"name", "size", "model", "table", "esp", "partitions", "free"}]}
+    {"memory", "swap", "disks": [{"name", "size", "model", "table", "esp", "partitions", "free"}]}
 
   {"cmd": "install", "disk", "mode": "erase"|"alongside"|"manual",
-   "root": "/dev/…", "esp": "/dev/…", "create": {"start", "end"},
-   "encrypt": true|false, "password": "…"}
+   "encrypt": true|false, "password": "…", "hibernate": true|false,
+   "manual": {"delete": ["/dev/…"], "resize": [{"part": "/dev/…", "size"}],
+              "root": {"part": "/dev/…", "format": "btrfs"}, "esp": …, "home": …, "swap": …,
+              "create": [{"role": "root"|"esp"|"home"|"swap", "start", "end", "format"}]}}
     {"progress": 0-100, "message"} … then {"done": true} or {"error": "…"}
 
-The disk the installer runs from is never a target, and the EFI partition is never formatted -
-only mounted. Anything else the request names is written to.
+  {"cmd": "partition", "disk", "op": "delete"|"resize"|"create",
+   "part": "/dev/…", "size", "role": "root"|"esp"|"home"|"swap", "start", "end"}
+    {"ok": true, "part": "/dev/…"} (part: the new one)
+    One manual-page action, done on the disk at once so the list and the free space it made
+    are real (delete, resize with its filesystem, or create).
+
+The disk the installer runs from is never a target. "alongside" uses only free space: the
+installer makes its own EFI system partition and root there, and never mounts or writes an
+existing partition. "manual" does exactly what the user planned: the partitions they named are
+deleted, made, formatted and mounted, and nothing else is touched. "erase" wipes the disk, because
+it was chosen explicitly.
 """
 
 import atexit
@@ -32,8 +43,28 @@ SECTOR = 512
 MiB = 1024 ** 2
 GiB = 1024 ** 3
 MIN_FREE = 20 * GiB
+ESP_SIZE = 1 * GiB
+LOG_PATH = "/var/log/taris-install.log"
+LOG = MNT + LOG_PATH
 
 REQ = {}
+
+
+def mem_total():
+    """The machine's memory, in bytes (the live system's, the same hardware)."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def swap_size():
+    """The swap hibernation needs: memory rounded up to GiB, plus 1 GiB, at least 4 GiB."""
+    return max(4 * GiB, ((mem_total() + GiB - 1) // GiB) * GiB + GiB)
 
 
 # --- talking ----------------------------------------------------------------------------------
@@ -63,11 +94,33 @@ def out(*args):
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def visible(*args):
-    """A long command, its output going to the installer's log (stderr), not the JSON stream"""
-    result = subprocess.run(args, stdout=sys.stderr, stderr=sys.stderr)
-    if result.returncode != 0:
-        fail("%s failed" % args[0])
+def run_logged(args, log, input_text=None):
+    """A long command, its output going to the console and a log file, not the JSON stream.
+
+    On failure the last lines of its output are in the error the screen shows, so a failure can be
+    read without the console.
+    """
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    tail = []
+    with open(log, "a") as f:
+        f.write("$ %s\n" % " ".join(args))
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if input_text is not None:
+            proc.stdin.write(input_text)
+            proc.stdin.close()
+        for line in proc.stdout:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            f.write(line)
+            tail.append(line.rstrip())
+            if len(tail) > 40:
+                tail.pop(0)
+        code = proc.wait()
+        f.write("\n")
+    if code != 0:
+        fail("%s failed:\n%s" % (args[0], "\n".join(tail[-12:])))
+    return tail
 
 
 # --- the machine ------------------------------------------------------------------------------
@@ -139,7 +192,15 @@ def live_disks():
 
 
 def disk_of(device):
-    return out("lsblk", "-npo", "PKNAME", device).splitlines()[0].strip() if device else ""
+    if not device:
+        return ""
+    lines = out("lsblk", "-npo", "PKNAME", device).splitlines()
+    if lines:
+        return lines[0].strip()
+    # Just partitioned, and udev hasn't made the device node yet: sysfs knows the parent
+    link = os.path.realpath("/sys/class/block/%s" % os.path.basename(device))
+    parent = os.path.basename(os.path.dirname(link))
+    return "/dev/" + parent if parent and parent != "block" else ""
 
 
 def disk_is_protected(disk):
@@ -172,7 +233,7 @@ def disks_data():
         for p in parts:
             info = children.get(p["name"], {})
             partitions.append({
-                "name": p["name"], "size": p["size"],
+                "name": p["name"], "size": p["size"], "start": p["start"],
                 "fstype": info.get("fstype") or "", "label": info.get("label") or "",
                 "partlabel": info.get("partlabel") or "",
                 "mountpoints": [m for m in info.get("mountpoints") or [] if m],
@@ -191,7 +252,8 @@ def disks_data():
 
 
 def list_disks():
-    print(json.dumps({"uefi": os.path.isdir("/sys/firmware/efi"), "disks": disks_data()}), flush=True)
+    print(json.dumps({"uefi": os.path.isdir("/sys/firmware/efi"), "memory": mem_total(),
+                      "swap": swap_size(), "disks": disks_data()}), flush=True)
 
 
 # --- installing ------------------------------------------------------------------------------
@@ -214,17 +276,330 @@ def new_partition(disk, before):
     fail("the new partition couldn't be found")
 
 
-def create_in_free(disk, start, end):
-    before = set(partitions_of(disk))
+def create_in_free(disk, start, end, with_esp, swap=0):
+    """TarisOS's own EFI system partition, root and swap in free space: nothing else is used.
+
+    Returns (esp, root, swap); esp is "" on a BIOS machine, swap "" without hibernation.
+    """
     first = start // MiB + 1
     last = end // MiB
-    if last - first < MIN_FREE // MiB:
-        fail("that space is too small (20 GB at least)")
-    say(5, "Making the root partition")
+    swap_mib = swap // MiB
+    need = MIN_FREE // MiB + (ESP_SIZE // MiB if with_esp else 0) + swap_mib
+    if last - first < need:
+        fail("that free space is too small (%d GB at least)" % ((need * MiB) // GiB))
+    esp = ""
+    if with_esp:
+        before = set(partitions_of(disk))
+        say(5, "Making the EFI partition")
+        run("parted", "-s", "-a", "optimal", disk, "unit", "MiB",
+            "mkpart", "TARIS_ESP", "fat32", "%dMiB" % first, "%dMiB" % (first + ESP_SIZE // MiB))
+        subprocess.run(["partprobe", disk], capture_output=True)
+        esp = new_partition(disk, before)
+        # Its number, from sysfs (lsblk's PARTN is empty without udev)
+        try:
+            with open("/sys/class/block/%s/partition" % os.path.basename(esp)) as f:
+                number = f.read().strip()
+        except OSError:
+            number = ""
+        if not number:
+            fail("the EFI partition's number couldn't be read")
+        run("parted", "-s", disk, "set", number, "esp", "on")
+    root_start = first + (ESP_SIZE // MiB if with_esp else 0)
+    root_end = last - swap_mib
+    before = set(partitions_of(disk))
+    say(7, "Making the root partition")
     run("parted", "-s", "-a", "optimal", disk, "unit", "MiB",
-        "mkpart", "taris", "btrfs", "%dMiB" % first, "%dMiB" % last)
+        "mkpart", "taris", "btrfs", "%dMiB" % root_start, "%dMiB" % root_end)
     subprocess.run(["partprobe", disk], capture_output=True)
-    return new_partition(disk, before)
+    root = new_partition(disk, before)
+    swap_part = ""
+    if swap_mib:
+        before = set(partitions_of(disk))
+        say(8, "Making the swap partition")
+        run("parted", "-s", "-a", "optimal", disk, "unit", "MiB",
+            "mkpart", "taris-swap", "linux-swap", "%dMiB" % (root_end + 1), "%dMiB" % last)
+        subprocess.run(["partprobe", disk], capture_output=True)
+        swap_part = new_partition(disk, before)
+    return esp, root, swap_part
+
+
+def part_number(device):
+    """The partition's number on its disk (from sysfs: lsblk's PARTN is empty without udev)"""
+    try:
+        with open("/sys/class/block/%s/partition" % os.path.basename(device)) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def mountpoints_of(part):
+    return [m for m in out("lsblk", "-nro", "MOUNTPOINTS", part).splitlines() if m.strip()]
+
+
+def manual_plan(disk, uefi):
+    """The user's own partitioning: what to delete, resize, make, format and use where.
+
+    Nothing here is guessed: a partition is only ever touched if the request names it.
+    """
+    spec = REQ.get("manual") or {}
+    assigned = {}
+    for role in ("root", "esp", "home", "swap"):
+        entry = spec.get(role) or {}
+        part = entry.get("part", "")
+        if part:
+            assigned[role] = {"part": part, "format": entry.get("format", "")}
+    delete = [p for p in spec.get("delete") or [] if p]
+    resizes = [r for r in spec.get("resize") or [] if r]
+    creates = [c for c in spec.get("create") or [] if c]
+
+    existing = partitions_of(disk)
+    used = [e["part"] for e in assigned.values()]
+    for part in delete + used + [r.get("part", "") for r in resizes]:
+        if part not in existing:
+            fail("%s isn't a partition of %s" % (part, disk))
+        if mountpoints_of(part):
+            fail("%s is mounted: unmount it first" % part)
+    for part in delete:
+        if part in used:
+            fail("%s is both deleted and used" % part)
+
+    # The disk as it will be: resized partitions at their new size, the rest as they are, the
+    # deleted ones gone
+    table = {p["name"]: p for p in table_of(disk)[1]}
+    planned = {}
+    for r in resizes:
+        part = r.get("part", "")
+        if part in delete:
+            fail("%s is both deleted and resized" % part)
+        size = int(r.get("size") or 0)
+        if size < 64 * MiB:
+            fail("a partition can't be smaller than 64 MB")
+        end = table[part]["start"] + size
+        if end > size_of(disk):
+            fail("%s doesn't fit on the disk" % part)
+        planned[part] = (table[part]["start"], end)
+    spans = []
+    for p in table.values():
+        if p["name"] in delete:
+            continue
+        s, e = planned.get(p["name"], (p["start"], p["start"] + p["size"]))
+        spans.append((s, e, p["name"]))
+    spans.sort()
+    for a, b in zip(spans, spans[1:]):
+        if a[1] > b[0]:
+            fail("%s and %s would overlap" % (a[2], b[2]))
+
+    # Free space after the deletions and resizes: where new partitions can go
+    effective = [{"name": name, "start": start, "size": end - start} for start, end, name in spans]
+    free = free_regions(disk, effective)
+    create_spans = []
+    for c in creates:
+        if c.get("role") in assigned:
+            fail("%s is already chosen" % c.get("role"))
+        span = (int(c["start"]), int(c["end"]))
+        if not any(span[0] >= f["start"] and span[1] <= f["end"] for f in free):
+            fail("a new partition isn't in free space")
+        create_spans.append(span)
+
+    if len({c.get("role", "root") for c in creates}) != len(creates):
+        fail("two new partitions have the same role")
+    roles = set(assigned) | {c.get("role", "root") for c in creates}
+    if "root" not in roles:
+        fail("no root partition chosen")
+    if uefi and "esp" not in roles:
+        fail("no EFI partition chosen")
+    create_spans.sort()
+    for a, b in zip(create_spans, create_spans[1:]):
+        if a[1] > b[0]:
+            fail("the new partitions overlap")
+    return assigned, delete, resizes, creates
+
+
+def resize_partition(disk, part, size):
+    """A partition's boundary moved, with its filesystem (btrfs, ext4 or swap) resized to match"""
+    info = next((p for p in table_of(disk)[1] if p["name"] == part), None)
+    if not info:
+        fail("%s isn't there any more" % part)
+    number = part_number(part)
+    if not number:
+        fail("the number of %s couldn't be read" % part)
+    new_end = info["start"] + size
+    grow = new_end > info["start"] + info["size"]
+    fs = out("blkid", "-s", "TYPE", "-o", "value", part)
+    say(6, "Resizing %s" % part)
+
+    def move_boundary():
+        # parted asks before shrinking even with -s: the answer goes in
+        result = subprocess.run(["parted", "---pretend-input-tty", disk, "unit", "MiB",
+                                 "resizepart", number, "%dMiB" % (new_end // MiB)],
+                                input="Yes\n", capture_output=True, text=True)
+        if result.returncode != 0:
+            detail = (result.stderr.strip() or result.stdout.strip() or
+                      "exit %d" % result.returncode).splitlines()[-1]
+            fail("parted: %s" % detail)
+        subprocess.run(["partprobe", disk], capture_output=True)
+        time.sleep(0.5)
+
+    if fs == "btrfs":
+        os.makedirs("/run/taris-resize", exist_ok=True)
+        if not grow:
+            run("mount", part, "/run/taris-resize")
+            try:
+                run("btrfs", "filesystem", "resize", str(max(64 * MiB, size - 16 * MiB)),
+                    "/run/taris-resize")
+            finally:
+                subprocess.run(["umount", "/run/taris-resize"], capture_output=True)
+        move_boundary()
+        if grow:
+            run("mount", part, "/run/taris-resize")
+            try:
+                run("btrfs", "filesystem", "resize", "max", "/run/taris-resize")
+            finally:
+                subprocess.run(["umount", "/run/taris-resize"], capture_output=True)
+    elif fs == "ext4":
+        subprocess.run(["e2fsck", "-f", "-y", part], capture_output=True)
+        if not grow:
+            run("resize2fs", part, "%dM" % max(64, size // MiB - 16))
+        move_boundary()
+        if grow:
+            subprocess.run(["e2fsck", "-f", "-y", part], capture_output=True)
+            run("resize2fs", part)
+    elif fs == "swap":
+        move_boundary()
+        run("mkswap", part)
+    elif fs == "":
+        move_boundary()
+    else:
+        fail("the %s filesystem on %s can't be resized" % (fs, part))
+
+
+def manual_apply(disk, assigned, delete, resizes, creates):
+    """Does what the user planned: delete, resize, make"""
+    for part in sorted(delete, key=lambda p: int(part_number(p) or 0), reverse=True):
+        say(4, "Deleting %s" % part)
+        run("parted", "-s", disk, "rm", part_number(part))
+    if delete:
+        subprocess.run(["partprobe", disk], capture_output=True)
+
+    for r in resizes:
+        resize_partition(disk, r["part"], int(r["size"]))
+
+    for c in creates:
+        role = c.get("role", "root")
+        if role not in ("root", "esp", "home", "swap"):
+            fail("unknown partition role %s" % role)
+        before = set(partitions_of(disk))
+        say(5, "Making a %s partition" % role)
+        type_ = {"esp": "fat32", "swap": "linux-swap"}.get(role, "btrfs")
+        run("parted", "-s", "-a", "optimal", disk, "unit", "MiB",
+            "mkpart", role, type_, "%dMiB" % (int(c["start"]) // MiB + 1), "%dMiB" % (int(c["end"]) // MiB))
+        subprocess.run(["partprobe", disk], capture_output=True)
+        part = new_partition(disk, before)
+        if role == "esp":
+            number = part_number(part)
+            if not number:
+                fail("the EFI partition's number couldn't be read")
+            run("parted", "-s", disk, "set", number, "esp", "on")
+        assigned[role] = {"part": part,
+                          "format": c.get("format") or {"esp": "fat32", "swap": "swap"}.get(role, "btrfs")}
+    return assigned
+
+
+def format_partition(part, fmt, label):
+    if fmt in ("", "keep"):
+        return
+    if fmt == "btrfs":
+        run("mkfs.btrfs", "-f", "-L", label, part)
+    elif fmt == "fat32":
+        run("mkfs.fat", "-F32", "-n", label, part)
+    elif fmt == "ext4":
+        run("mkfs.ext4", "-F", "-L", label, part)
+    elif fmt == "swap":
+        run("mkswap", "-L", label, part)
+    else:
+        fail("unknown filesystem %s" % fmt)
+
+
+def in_use(part):
+    """Mounted, or in use as swap: the kernel would fight a change to it"""
+    if mountpoints_of(part):
+        return True
+    try:
+        with open("/proc/swaps") as f:
+            return any(line.split()[0] == part for line in f.readlines()[1:])
+    except OSError:
+        return False
+
+
+def delete_partition(disk):
+    part = REQ.get("part", "")
+    if not part or not os.path.exists(part):
+        fail("no partition")
+    if disk_of(part) != disk:
+        fail("%s isn't on %s" % (part, disk))
+    if in_use(part):
+        fail("%s is in use: unmount it first" % part)
+    number = part_number(part)
+    if not number:
+        fail("the number of %s couldn't be read" % part)
+    run("parted", "-s", disk, "rm", number)
+    subprocess.run(["partprobe", disk], capture_output=True)
+    subprocess.run(["udevadm", "settle"], capture_output=True)
+    print(json.dumps({"ok": True}), flush=True)
+
+
+def create_partition(disk):
+    role = REQ.get("role", "root")
+    if role not in ("root", "esp", "home", "swap"):
+        fail("unknown partition role %s" % role)
+    start, end = int(REQ.get("start") or 0), int(REQ.get("end") or 0)
+    if end - start < 64 * MiB:
+        fail("a partition can't be smaller than 64 MB")
+    free = free_regions(disk, table_of(disk)[1])
+    if not any(start >= f["start"] and end <= f["end"] for f in free):
+        fail("that space isn't free any more: refresh and try again")
+    before = set(partitions_of(disk))
+    type_ = {"esp": "fat32", "swap": "linux-swap"}.get(role, "btrfs")
+    run("parted", "-s", "-a", "optimal", disk, "unit", "MiB",
+        "mkpart", role, type_, "%dMiB" % (start // MiB + 1), "%dMiB" % (end // MiB))
+    subprocess.run(["partprobe", disk], capture_output=True)
+    part = new_partition(disk, before)
+    if role == "esp":
+        number = part_number(part)
+        if not number:
+            fail("the EFI partition's number couldn't be read")
+        run("parted", "-s", disk, "set", number, "esp", "on")
+    print(json.dumps({"ok": True, "part": part}), flush=True)
+
+
+def change_partitions():
+    """One manual-page action, done on the disk at once: delete, resize or create"""
+    disk = REQ.get("disk", "")
+    op = REQ.get("op", "")
+    if not disk or not os.path.exists(disk):
+        fail("no disk")
+    if disk_is_protected(disk):
+        fail("%s is the installer's own medium (or has something mounted): it can't be written to" % disk)
+    if op == "delete":
+        delete_partition(disk)
+    elif op == "resize":
+        part = REQ.get("part", "")
+        size = int(REQ.get("size") or 0)
+        if size < 64 * MiB:
+            fail("a partition can't be smaller than 64 MB")
+        info = next((p for p in table_of(disk)[1] if p["name"] == part), None)
+        if not info:
+            fail("%s isn't a partition of %s" % (part or "the partition", disk))
+        if info["start"] + size > size_of(disk):
+            fail("%s doesn't fit on the disk" % part)
+        if in_use(part):
+            fail("%s is in use: unmount it first" % part)
+        resize_partition(disk, part, size)
+        print(json.dumps({"ok": True}), flush=True)
+    elif op == "create":
+        create_partition(disk)
+    else:
+        fail("no partition operation")
 
 
 def check_keyring():
@@ -261,9 +636,13 @@ def gpu_packages():
 def install():
     disk = REQ.get("disk", "")
     mode = REQ.get("mode", "")
-    root = REQ.get("root", "")
-    esp = REQ.get("esp", "")
+    root = esp = home = swap = ""
+    formats = {}
     uefi = os.path.isdir("/sys/firmware/efi")
+    hibernate = bool(REQ.get("hibernate"))
+    encrypt = bool(REQ.get("encrypt"))
+    swap_need = swap_size() if hibernate else 0
+    swap_offset = ""
 
     if not disk or not os.path.exists(disk):
         fail("no disk")
@@ -279,58 +658,89 @@ def install():
     say(2, "Checking the keys")
     check_keyring()
 
+    created_esp = False
+    swap_part_space = swap_need if hibernate and not encrypt else 0
     if mode == "erase":
+        # The one mode that wipes a disk: chosen explicitly, so everything on it goes
+        if hibernate and size_of(disk) < MIN_FREE + swap_need + (ESP_SIZE if uefi else 0):
+            fail("the disk is too small (%d GB at least for this choice)" % ((MIN_FREE + swap_need) // GiB))
         say(5, "Partitioning %s" % disk)
         run("wipefs", "-a", disk)
         run("parted", "-s", "-a", "optimal", disk, "mklabel", "gpt")
-        run("parted", "-s", "-a", "optimal", disk, "mkpart", "ESP", "fat32", "1MiB", "1025MiB")
-        run("parted", "-s", "-a", "optimal", disk, "set", "1", "esp", "on")
-        run("parted", "-s", "-a", "optimal", disk, "mkpart", "taris", "btrfs", "1025MiB", "100%")
+        disk_mib = size_of(disk) // MiB
+        root_start = 1 + (ESP_SIZE // MiB if uefi else 0)
+        root_end = disk_mib - swap_part_space // MiB
+        if root_end <= root_start:
+            fail("the disk is too small for the system and its swap")
+        if uefi:
+            run("parted", "-s", "-a", "optimal", disk, "mkpart", "TARIS_ESP", "fat32",
+                "1MiB", "%dMiB" % (1 + ESP_SIZE // MiB))
+            run("parted", "-s", "-a", "optimal", disk, "set", "1", "esp", "on")
+        run("parted", "-s", "-a", "optimal", disk, "mkpart", "taris", "btrfs",
+            "%dMiB" % root_start, "%dMiB" % root_end)
+        if swap_part_space:
+            run("parted", "-s", "-a", "optimal", disk, "mkpart", "taris-swap", "linux-swap",
+                "%dMiB" % (root_end + 1), "100%")
         subprocess.run(["partprobe", disk], capture_output=True)
         parts = []
+        want = (2 if uefi else 1) + (1 if swap_part_space else 0)
         for _ in range(40):
             parts = partitions_of(disk)
-            if len(parts) >= 2:
+            if len(parts) >= want:
                 break
             time.sleep(0.5)
-        if len(parts) < 2:
+        if len(parts) < want:
             fail("the new partitions couldn't be read")
         if uefi:
             esp, root = parts[0], parts[1]
+            created_esp = True
         else:
-            root = parts[1]
+            root = parts[0]
+        if swap_part_space:
+            swap = parts[want - 1]
     elif mode == "alongside":
-        # A partition an earlier attempt made is used again rather than a second one added
-        root = REQ.get("root") or next(
-            (p for p in partitions_of(disk) if out("lsblk", "-dnro", "PARTLABEL", p) == "taris"), "")
-        if root:
-            say(5, "Using %s from an earlier attempt" % root)
-        else:
-            free = max(free_regions(disk, table_of(disk)[1]), key=lambda f: f["size"], default=None)
-            if not free or free["size"] < MIN_FREE:
-                fail("there's no free space of at least 20 GB on %s" % disk)
-            root = create_in_free(disk, free["start"], free["end"])
-        esp = REQ.get("esp") or next((d["esp"] for d in disks_data() if d["name"] == disk), "")
-        if uefi and not esp:
-            fail("no EFI partition on %s" % disk)
+        # Only free space: TarisOS gets an EFI partition and root of its own, and the other
+        # system's partitions (its EFI partition included) are never mounted or written
+        need = MIN_FREE + (ESP_SIZE if uefi else 0) + swap_need
+        free = max(free_regions(disk, table_of(disk)[1]), key=lambda f: f["size"], default=None)
+        if not free or free["size"] < need:
+            fail("there's no free space of at least %d GB on %s" % (need // GiB, disk))
+        esp, root, swap = create_in_free(disk, free["start"], free["end"], uefi, swap_part_space)
+        created_esp = bool(esp)
     else:
-        create = REQ.get("create") or {}
-        if create.get("start") is not None and create.get("end") is not None:
-            root = create_in_free(disk, int(create["start"]), int(create["end"]))
-        if not root or not os.path.exists(root):
-            fail("no root partition")
-        if uefi and (not esp or not os.path.exists(esp)):
-            fail("no EFI partition")
+        # Manual: exactly what the user planned (delete, make, format, use where)
+        assigned, delete, resizes, creates = manual_plan(disk, uefi)
+        assigned = manual_apply(disk, assigned, delete, resizes, creates)
+        root = assigned["root"]["part"]
+        esp = assigned.get("esp", {}).get("part", "")
+        home = assigned.get("home", {}).get("part", "")
+        swap = assigned.get("swap", {}).get("part", "")
+        if hibernate:
+            if not swap:
+                fail("hibernation needs a swap partition in manual partitioning")
+            sizes = {p["name"]: p["size"] for p in table_of(disk)[1]}
+            if sizes.get(swap, 0) < swap_need:
+                fail("the swap partition is too small for hibernation (%d GB needed)" % (swap_need // GiB))
+        formats = {role: entry.get("format", "") for role, entry in assigned.items()}
+        if formats.get("root") not in ("btrfs", ""):
+            fail("the root must be btrfs")
 
-    if esp and out("blkid", "-s", "TYPE", "-o", "value", esp) != "vfat":
-        fail("%s is not an EFI partition" % esp)
-    if root == esp:
-        fail("the root and the EFI partition can't be the same")
+    if mode != "manual":
+        formats = {"root": "btrfs", "esp": "fat32" if created_esp else ""}
+
+    if esp and formats.get("esp") != "fat32" and out("blkid", "-s", "TYPE", "-o", "value", esp) != "vfat":
+        fail("%s isn't an EFI partition" % esp)
+    chosen = [p for p in (root, esp, home, swap) if p]
+    if len(set(chosen)) != len(chosen):
+        fail("the same partition can't be used twice")
+    for part in chosen:
+        if disk_of(part) != disk:
+            fail("%s isn't on %s" % (part, disk))
     if disk_is_protected(disk_of(root)):
         fail("the root partition is on the installer's own medium")
 
     target = root
-    if REQ.get("encrypt"):
+    if encrypt:
         password = (REQ.get("password") or "").encode()
         if not password:
             fail("no disk password")
@@ -347,34 +757,52 @@ def install():
         target = "/dev/mapper/taris-root"
 
     say(12, "Making the filesystems")
-    if mode == "erase" and uefi:
-        run("mkfs.fat", "-F32", "-n", "TARIS_ESP", esp)
+    if esp:
+        format_partition(esp, formats.get("esp", ""), "TARIS_ESP")
+    if home:
+        format_partition(home, formats.get("home", ""), "taris-home")
+    if swap:
+        format_partition(swap, "swap", "swap")
     run("mkfs.btrfs", "-f", "-L", "taris-root", target)
 
     say(16, "Making the subvolumes")
     os.makedirs(MNT, exist_ok=True)
     run("mount", target, MNT)
     run("btrfs", "subvolume", "create", MNT + "/@")
-    run("btrfs", "subvolume", "create", MNT + "/@home")
+    if not home:
+        run("btrfs", "subvolume", "create", MNT + "/@home")
     run("umount", MNT)
     run("mount", "-o", "compress=zstd:1,subvol=@", target, MNT)
     os.makedirs(MNT + "/boot", exist_ok=True)
     os.makedirs(MNT + "/home", exist_ok=True)
     if esp:
         run("mount", esp, MNT + "/boot")
-    run("mount", "-o", "compress=zstd:1,subvol=@home", target, MNT + "/home")
+    if home:
+        run("mount", home, MNT + "/home")
+    else:
+        run("mount", "-o", "compress=zstd:1,subvol=@home", target, MNT + "/home")
+    if hibernate and encrypt and not swap:
+        # Inside the encrypted root, so the hibernation image is encrypted with it
+        say(20, "Making the hibernation swap file")
+        run("btrfs", "filesystem", "mkswapfile", "--size", "%dG" % (swap_need // GiB), MNT + "/swapfile")
+        swap_offset = out("btrfs", "inspect-internal", "map-swapfile", "-r", MNT + "/swapfile")
+        if not swap_offset:
+            fail("the swap file's resume offset couldn't be read")
+    if swap:
+        run("swapon", swap)
 
     say(22, "Installing the system")
     with open("/usr/share/taris/installer/packages") as f:
         packages = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
     extra = gpu_packages()
-    if mode == "alongside":
+    # Another system may be kept (in a dual boot, or in manual partitioning)
+    if mode in ("alongside", "manual"):
         extra.append("os-prober")
-    visible("pacstrap", "-P", MNT, *packages, *extra)
+    run_logged(["pacstrap", "-P", MNT, *packages, *extra], LOG)
     subprocess.run(["sh", "-c", "rm -rf %s/var/cache/pacman/pkg/*" % MNT], capture_output=True)
 
     say(70, "Writing the settings")
-    write_config(target, esp, root)
+    write_config(target, esp, root, home, swap, swap_offset)
     say(75, "Configuring TarisOS")
     configure(disk, uefi, mode)
 
@@ -402,13 +830,27 @@ def write(path, text):
         f.write(text)
 
 
-def write_config(target, esp, root):
+def write_config(target, esp, root, home="", swap="", swap_offset=""):
     root_uuid = uuid(target)
+    # Where hibernation resumes from: the swap partition, or the swap file in the root
+    resume = ""
+    if swap:
+        resume = "resume=UUID=%s" % uuid(swap)
+    elif swap_offset:
+        resume = "resume=UUID=%s resume_offset=%s" % (root_uuid, swap_offset)
     lines = ["# /etc/fstab: static file system information (TarisOS)",
              "#",
              "# <file system> <dir> <type> <options> <dump> <pass>",
-             "UUID=%s / btrfs rw,relatime,compress=zstd:1,subvol=@ 0 0" % root_uuid,
-             "UUID=%s /home btrfs rw,relatime,compress=zstd:1,subvol=@home 0 0" % root_uuid]
+             "UUID=%s / btrfs rw,relatime,compress=zstd:1,subvol=@ 0 0" % root_uuid]
+    if home:
+        lines.append("UUID=%s /home %s rw,relatime 0 0"
+                     % (uuid(home), out("blkid", "-s", "TYPE", "-o", "value", home)))
+    else:
+        lines.append("UUID=%s /home btrfs rw,relatime,compress=zstd:1,subvol=@home 0 0" % root_uuid)
+    if swap:
+        lines.append("UUID=%s none swap defaults 0 0" % uuid(swap))
+    elif swap_offset:
+        lines.append("/swapfile none swap defaults 0 0")
     if esp:
         lines.append("UUID=%s /boot vfat rw,relatime,fmask=0022,dmask=0022,codepage=437,"
                      "iocharset=iso8859-1,shortname=mixed,errors=remount-ro 0 2" % uuid(esp))
@@ -421,30 +863,34 @@ def write_config(target, esp, root):
     os.makedirs(MNT + "/etc/default/grub.d", exist_ok=True)
     os.makedirs(MNT + "/etc/taris", exist_ok=True)
     write(MNT + "/etc/default/grub.d/taris-root.cfg", 'GRUB_CMDLINE_LINUX="rootflags=subvol=@"\n')
+    if resume:
+        write(MNT + "/etc/default/grub.d/taris-hibernate.cfg",
+              "# TarisOS: hibernation, resumed from this swap by the initramfs\n"
+              "GRUB_CMDLINE_LINUX_DEFAULT=\"${GRUB_CMDLINE_LINUX_DEFAULT} %s\"\n" % resume)
     if os.path.exists("/dev/mapper/taris-root"):
         partuuid = out("blkid", "-s", "PARTUUID", "-o", "value", root)
         write(MNT + "/etc/mkinitcpio.conf.d/taris-00-root.conf",
               "# TarisOS: the btrfs root, and the disk unlock (Plymouth's password prompt) before it's mounted\n"
               "MODULES=(btrfs)\n"
-              "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block plymouth encrypt filesystems fsck)\n")
+              "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block plymouth encrypt%s filesystems fsck)\n"
+              % (" resume" if resume else ""))
         write(MNT + "/etc/default/grub.d/taris-crypt.cfg",
               "# TarisOS: the encrypted root, unlocked by the initramfs (the Plymouth prompt)\n"
               "GRUB_CMDLINE_LINUX_DEFAULT=\"${GRUB_CMDLINE_LINUX_DEFAULT} cryptdevice=PARTUUID=%s:root:allow-discards quiet splash\"\n" % partuuid)
         write(MNT + "/etc/taris/encryption.keep",
               "/etc/fstab\n/etc/crypttab\n/etc/machine-id\n/etc/default/grub.d/taris-root.cfg\n"
-              "/etc/default/grub.d/taris-crypt.cfg\n/etc/mkinitcpio.conf.d/taris-00-root.conf\n"
+              "/etc/default/grub.d/taris-crypt.cfg\n/etc/default/grub.d/taris-hibernate.cfg\n"
+              "/etc/mkinitcpio.conf.d/taris-00-root.conf\n"
               "/etc/plymouth/plymouthd.conf\n/etc/taris/encryption.keep\n")
     else:
         write(MNT + "/etc/mkinitcpio.conf.d/taris-00-root.conf",
-              "# TarisOS: the btrfs root\nMODULES=(btrfs)\n")
+              "# TarisOS: the btrfs root\nMODULES=(btrfs)\n" +
+              ("HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block resume filesystems fsck)\n" if resume else ""))
 
-    if REQ.get("mode") == "alongside":
+    if REQ.get("mode") in ("alongside", "manual"):
         write(MNT + "/etc/default/grub.d/taris-zz-dualboot.cfg",
-              "# TarisOS: the boot menu is shown (the other system is in it), with a few seconds to choose\n"
+              "# TarisOS: the boot menu is shown (another system may be in it), with a few seconds to choose\n"
               "GRUB_TIMEOUT=5\nGRUB_TIMEOUT_STYLE=menu\nGRUB_DISABLE_OS_PROBER=false\n")
-        write(MNT + "/etc/mkinitcpio.conf.d/taris-00-compression.conf",
-              "# TarisOS: the initramfs compressed harder than the default, as the EFI system partition it\n"
-              "# shares with the other system has little room\nCOMPRESSION=\"xz\"\n")
 
     run("install", "-m644", "/usr/share/taris/installer/pacman.conf", MNT + "/etc/pacman.conf")
     sync_dir = MNT + "/var/lib/pacman/sync"
@@ -456,15 +902,13 @@ def write_config(target, esp, root):
 
 def configure(disk, uefi, mode):
     env = ["UEFI=" + ("yes" if uefi else "no"),
-           "ALONGSIDE=" + ("yes" if mode == "alongside" else "no"),
+           "ALONGSIDE=" + ("yes" if mode in ("alongside", "manual") else "no"),
            "DISK=" + disk,
            "LUKS=" + ("yes" if os.path.exists("/dev/mapper/taris-root") else "no")]
     with open("/usr/share/taris/installer/configure.sh") as f:
         script = f.read()
-    result = subprocess.run(["arch-chroot", MNT, "env"] + env + ["/bin/bash", "-euo", "pipefail", "-s"],
-                            input=script.encode(), stdout=sys.stderr, stderr=sys.stderr)
-    if result.returncode != 0:
-        fail("configuring the system failed")
+    run_logged(["arch-chroot", MNT, "env"] + env + ["/bin/bash", "-euo", "pipefail", "-s"],
+               MNT + LOG_PATH, script)
 
 
 def main():
@@ -484,6 +928,10 @@ def main():
         if os.geteuid() != 0:
             fail("the installer must run as root")
         install()
+    elif command == "partition":
+        if os.geteuid() != 0:
+            fail("the installer must run as root")
+        change_partitions()
     else:
         fail("unknown command")
 

@@ -268,7 +268,8 @@ if style.columns == "1" then
   hl.config({ scrolling = { column_width = 0.97 } })
 end
 if style.floatnew == "1" then
-  hl.window_rule({ match = { class = ".*" }, float = true })
+  -- .+ rather than .*: Hyprland's matcher takes .* as matching nothing (the empty class)
+  hl.window_rule({ match = { class = ".+" }, float = true })
   -- Except the music player and the agent, tiled on their workspaces (spaces, above): this rule
   -- comes later, so it won over theirs
   for _, s in ipairs(spaces) do

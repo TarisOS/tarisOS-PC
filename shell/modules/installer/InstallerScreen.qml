@@ -14,6 +14,7 @@ import qs.components.containers
 import qs.components.controls
 import qs.components.images
 import qs.services
+import qs.modules.nexus.common
 
 // The installer's steps on one screen: the wallpaper blurred behind a card, like the lock screen
 Item {
@@ -24,18 +25,14 @@ Item {
 
     readonly property list<string> titles: ["", Tr.tr("Disk"), Tr.tr("Partitioning"), Tr.tr("Encryption"), Tr.tr("Install"), Tr.tr("Installing"), Tr.tr("Installed")]
 
+    // Enough free space for the root (20 GB), TarisOS's own EFI partition (1 GB) and, when
+    // hibernation is on, the swap it writes the memory's image to
+    readonly property real minSpace: 21 * 1024 * 1024 * 1024 + (installer.hibernate ? installer.swapSize : 0)
+
     readonly property bool partitionReady: {
-        if (!installer.manual) {
-            if (installer.disk === "")
-                return false;
-            if (!installer.alongside)
-                return true;
-            // The free space, and an EFI partition to share
-            return installer.biggestFree >= 20 * 1024 * 1024 * 1024 && (!installer.uefi || (installer.diskInfo !== null && installer.diskInfo.esp !== ""));
-        }
-        if (installer.uefi && installer.espPart === "")
-            return false;
-        return installer.rootPart !== "" || installer.createRegion !== null;
+        if (!installer.manual)
+            return installer.disk !== "" && (!installer.alongside || installer.biggestFree >= root.minSpace);
+        return installer.manualReady;
     }
 
     readonly property bool canNext: {
@@ -116,7 +113,7 @@ Item {
         color: Qt.alpha(Colours.palette.m3surface, 0.9)
         focus: true
 
-        Keys.onEscapePressed: root.back()
+        Keys.onEscapePressed: installer.pendingDelete !== "" ? installer.cancelDelete() : root.back()
 
         ColumnLayout {
             anchors.fill: parent
@@ -214,16 +211,6 @@ Item {
                         current: installer.disk
                         onChosen: item => installer.disk = item.key
                     }
-
-                    StyledText {
-                        Layout.fillWidth: true
-                        text: installer.diskInfo ? installer.diskInfo.partitions.map(p => p.name.replace("/dev/", "") + "  " + root.size(p.size) + "  " + (p.fstype || "-")).join("\n") : ""
-                        font: Tokens.font.body.small
-                        color: Colours.palette.m3onSurfaceVariant
-                        wrapMode: Text.Wrap
-                        maximumLineCount: 8
-                        elide: Text.ElideRight
-                    }
                 }
 
                 // Partitioning
@@ -254,80 +241,255 @@ Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: !installer.manual
-                        items: {
-                            const out = [{
-                                    key: "erase",
-                                    label: Tr.tr("Use the whole disk"),
-                                    detail: Tr.tr("Everything on it is erased")
-                                }];
-                            if (installer.biggestFree >= 20 * 1024 * 1024 * 1024)
-                                out.push({
-                                    key: "alongside",
-                                    label: Tr.tr("Use the free space"),
-                                    detail: Tr.tr("What's on the disk is kept") + " · " + root.size(installer.biggestFree)
-                                });
-                            return out;
-                        }
+                        items: [{
+                                key: "erase",
+                                label: Tr.tr("Use the whole disk"),
+                                detail: Tr.tr("Everything on it is erased")
+                            }, {
+                                key: "alongside",
+                                label: Tr.tr("Install beside another system"),
+                                detail: installer.biggestFree >= root.minSpace ? Tr.tr("What's on the disk is kept") + " · " + root.size(installer.biggestFree) + " " + Tr.tr("free") : Tr.tr("No free space: 21 GB needed")
+                            }]
                         current: installer.alongside ? "alongside" : "erase"
                         onChosen: item => installer.alongside = item.key === "alongside"
                     }
 
-                    // Manual: the EFI partition, then the root
+                    StyledText {
+                        Layout.fillWidth: true
+                        visible: !installer.manual && installer.alongside && installer.biggestFree < root.minSpace
+                        text: Tr.tr("There's no free space of at least %1. Make some in the other system first, or use manual partitioning to resize or delete a partition.").arg(root.size(root.minSpace))
+                        color: Colours.palette.m3onSurfaceVariant
+                        font: Tokens.font.body.small
+                        wrapMode: Text.Wrap
+                    }
+
+                    ToggleRow {
+                        Layout.fillWidth: true
+                        text: Tr.tr("Hibernation")
+                        subtext: Tr.tr("Makes a %1 swap for the memory's image").arg(root.size(installer.swapSize))
+                        checked: installer.hibernate
+                        onToggled: installer.hibernate = checked
+                    }
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        visible: installer.manual && installer.hibernate && (installer.manualUse.swap === "" || ((installer.partitions.find(p => p.name === installer.manualUse.swap)?.size ?? 0) < installer.swapSize))
+                        text: Tr.tr("Assign a swap partition of at least %1 for hibernation").arg(root.size(installer.swapSize))
+                        color: Colours.palette.m3error
+                        font: Tokens.font.body.small
+                        wrapMode: Text.Wrap
+                    }
+
+                    // Manual: the user's own layout. Every partition and free region is listed,
+                    // and only what they act on is written.
                     ColumnLayout {
+                        id: manualPane
+
+                        readonly property bool selectedIsFree: installer.manualSelected.startsWith("free:")
+                        readonly property var selectedRegion: selectedIsFree ? (installer.freeRegions.find(f => "free:" + f.start === installer.manualSelected) ?? null) : null
+                        readonly property string selectedPart: selectedIsFree ? "" : installer.manualSelected
+
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: installer.manual
-                        spacing: Tokens.spacing.medium
-
-                        StyledText {
-                            visible: installer.uefi
-                            text: Tr.tr("EFI partition")
-                            font: Tokens.font.title.small
-                        }
-
-                        PickList {
-                            Layout.fillWidth: true
-                            visible: installer.uefi
-                            items: installer.partitions.filter(p => p.fstype === "vfat").map(p => ({
-                                        key: p.name,
-                                        label: p.name,
-                                        detail: root.size(p.size) + (p.mountpoints.length ? " · " + p.mountpoints.join(", ") : "")
-                                    }))
-                            current: installer.espPart
-                            onChosen: item => installer.espPart = item.key
-                        }
-
-                        StyledText {
-                            text: Tr.tr("Root partition")
-                            font: Tokens.font.title.small
-                        }
+                        spacing: Tokens.spacing.small
 
                         PickList {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             items: installer.partitions.map(p => ({
                                         key: p.name,
-                                        label: p.name,
-                                        detail: root.size(p.size) + " · " + (p.fstype || Tr.tr("empty"))
+                                        label: p.name.replace("/dev/", "") + "  ·  " + root.size(p.size),
+                                        detail: [
+                                            p.fstype || Tr.tr("empty"),
+                                            p.mountpoints.join(", "),
+                                            installer.roleOf(p.name)
+                                        ].filter(s => s).join("  ·  ")
                                     })).concat(installer.freeRegions.map(f => ({
                                             key: "free:" + f.start,
                                             label: Tr.tr("Free space"),
-                                            detail: root.size(f.size),
+                                            detail: installer.pendingCreate && installer.pendingCreate.start === f.start ? Tr.tr("creating…") : root.size(f.size),
                                             region: f
                                         })))
-                            current: installer.createRegion ? ("free:" + installer.createRegion.start) : installer.rootPart
+                            current: installer.manualSelected
                             onChosen: item => {
+                                installer.manualSelected = item.key;
                                 if (item.region) {
-                                    installer.createRegion = {
-                                        start: item.region.start,
-                                        end: item.region.end
-                                    };
-                                    installer.rootPart = "";
-                                } else {
-                                    installer.createRegion = null;
-                                    installer.rootPart = item.key;
+                                    createSizeField.text = (item.region.size / (1024 * 1024 * 1024)).toFixed(1);
+                                    return;
+                                }
+                                const p = installer.partitions.find(x => x.name === item.key);
+                                resizeField.text = p ? (p.size / (1024 * 1024 * 1024)).toFixed(1) : "";
+                            }
+                        }
+
+                        // What an existing partition is for
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Tokens.spacing.extraSmall
+                            visible: !manualPane.selectedIsFree && manualPane.selectedPart !== ""
+
+                            TextButton {
+                                text: Tr.tr("Root")
+                                onClicked: installer.assign("root", manualPane.selectedPart, "btrfs")
+                            }
+
+                            TextButton {
+                                text: Tr.tr("EFI")
+                                onClicked: installer.assign("esp", manualPane.selectedPart, "")
+                            }
+
+                            TextButton {
+                                text: Tr.tr("EFI (format)")
+                                onClicked: installer.assign("esp", manualPane.selectedPart, "fat32")
+                            }
+
+                            TextButton {
+                                text: Tr.tr("Home")
+                                onClicked: installer.assign("home", manualPane.selectedPart, "")
+                            }
+
+                            TextButton {
+                                text: Tr.tr("Home (format)")
+                                onClicked: installer.assign("home", manualPane.selectedPart, "btrfs")
+                            }
+
+                            TextButton {
+                                text: Tr.tr("Swap")
+                                onClicked: installer.assign("swap", manualPane.selectedPart, "swap")
+                            }
+
+                            TextButton {
+                                text: Tr.tr("Delete")
+                                disabled: installer.busy
+                                onClicked: installer.askDelete(manualPane.selectedPart)
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            visible: !manualPane.selectedIsFree && manualPane.selectedPart !== ""
+
+                            StyledTextField {
+                                id: resizeField
+
+                                Layout.fillWidth: true
+                                placeholderText: Tr.tr("New size in GB")
+                            }
+
+                            TextButton {
+                                text: Tr.tr("Resize")
+                                disabled: installer.busy
+                                onClicked: {
+                                    const gb = parseFloat(resizeField.text);
+                                    if (!isNaN(gb))
+                                        installer.resizePartition(manualPane.selectedPart, Math.round(gb * 1024 * 1024 * 1024));
                                 }
                             }
+                        }
+
+                        // A new partition in the free space: its size, then what it is for
+                        RowLayout {
+                            Layout.fillWidth: true
+                            visible: manualPane.selectedIsFree && manualPane.selectedRegion !== null
+
+                            StyledTextField {
+                                id: createSizeField
+
+                                Layout.fillWidth: true
+                                placeholderText: Tr.tr("Size in GB (the whole free space if empty)")
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Tokens.spacing.extraSmall
+                            visible: manualPane.selectedIsFree && manualPane.selectedRegion !== null
+
+                            TextButton {
+                                text: Tr.tr("Root here")
+                                disabled: installer.busy
+                                onClicked: installer.createPartition("root", manualPane.selectedRegion, parseFloat(createSizeField.text))
+                            }
+
+                            TextButton {
+                                text: Tr.tr("EFI here")
+                                disabled: installer.busy
+                                onClicked: installer.createPartition("esp", manualPane.selectedRegion, parseFloat(createSizeField.text))
+                            }
+
+                            TextButton {
+                                text: Tr.tr("Home here")
+                                disabled: installer.busy
+                                onClicked: installer.createPartition("home", manualPane.selectedRegion, parseFloat(createSizeField.text))
+                            }
+
+                            TextButton {
+                                text: Tr.tr("Swap here")
+                                disabled: installer.busy
+                                onClicked: installer.createPartition("swap", manualPane.selectedRegion, parseFloat(createSizeField.text))
+                            }
+                        }
+
+                        // What is being done to the disk right now
+                        StyledText {
+                            Layout.fillWidth: true
+                            visible: installer.busy
+                            text: {
+                                const op = installer.currentOp;
+                                if (!op)
+                                    return Tr.tr("Changing the disk…");
+                                const names = {
+                                    root: Tr.tr("root"),
+                                    esp: Tr.trCtx("EFI", "partition"),
+                                    home: Tr.tr("home"),
+                                    swap: Tr.tr("swap")
+                                };
+                                if (op.kind === "delete")
+                                    return Tr.tr("Deleting %1…").arg(String(op.part).replace("/dev/", ""));
+                                if (op.role)
+                                    return Tr.tr("Making the %1 partition…").arg(names[op.role] ?? op.role);
+                                return Tr.tr("Resizing %1…").arg(String(op.req.part).replace("/dev/", ""));
+                            }
+                            color: Colours.palette.m3onSurfaceVariant
+                            font: Tokens.font.body.small
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: {
+                                const names = {
+                                    root: Tr.tr("Root"),
+                                    esp: Tr.trCtx("EFI", "partition"),
+                                    home: Tr.tr("Home"),
+                                    swap: Tr.tr("Swap")
+                                };
+                                const parts = [];
+                                for (const role of ["root", "esp", "home", "swap"])
+                                    if (installer.manualUse[role])
+                                        parts.push(names[role] + ": " + installer.manualUse[role].replace("/dev/", ""));
+                                return parts.join("  ·  ");
+                            }
+                            color: Colours.palette.m3onSurfaceVariant
+                            font: Tokens.font.body.small
+                            wrapMode: Text.Wrap
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            visible: installer.partitionError !== ""
+                            text: installer.partitionError
+                            color: Colours.palette.m3error
+                            font: Tokens.font.body.small
+                            wrapMode: Text.Wrap
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: Tr.tr("Deleting or formatting erases what is on that partition.")
+                            color: Colours.palette.m3onSurfaceVariant
+                            font: Tokens.font.body.small
+                            wrapMode: Text.Wrap
                         }
                     }
                 }
@@ -370,6 +532,15 @@ Item {
                         errorText: Tr.tr("The passwords don't match")
                         onTextChanged: installer.passwordAgain = text
                     }
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        visible: installer.encrypt && installer.hibernate && installer.manual && installer.manualUse.swap !== ""
+                        text: Tr.tr("The swap partition isn't encrypted: the hibernation image on it isn't protected by the disk password")
+                        color: Colours.palette.m3error
+                        font: Tokens.font.body.small
+                        wrapMode: Text.Wrap
+                    }
                 }
 
                 // Confirm
@@ -390,32 +561,60 @@ Item {
 
                     StyledText {
                         Layout.fillWidth: true
-                        visible: installer.manual
-                        text: Tr.tr("Root") + ": " + (installer.rootPart || (installer.createRegion ? Tr.tr("new in free space") : "-"))
+                        visible: !installer.manual
+                        text: Tr.tr("Root") + ": " + (installer.alongside ? Tr.tr("new partition in the free space") : Tr.tr("new partition"))
                         font: Tokens.font.body.large
                     }
 
                     StyledText {
                         Layout.fillWidth: true
-                        visible: installer.manual && installer.rootPart !== ""
-                        text: Tr.tr("The root partition is formatted: everything on it is erased")
-                        color: Colours.palette.m3error
+                        visible: !installer.manual && installer.uefi
+                        text: Tr.trCtx("EFI", "partition") + ": " + (installer.alongside ? Tr.tr("new in the free space") : Tr.tr("new partition"))
+                        font: Tokens.font.body.large
+                    }
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        visible: installer.manual
+                        text: Tr.tr("Root") + ": " + (installer.manualUse.root || "-") + (installer.manualUse.root ? " (" + Tr.tr("formatted") + ")" : "")
+                        font: Tokens.font.body.large
+                    }
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        visible: installer.manual && installer.uefi
+                        text: Tr.trCtx("EFI", "partition") + ": " + (installer.manualUse.esp || "-")
+                        font: Tokens.font.body.large
+                    }
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        visible: installer.manual && installer.manualUse.home !== ""
+                        text: Tr.tr("Home") + ": " + installer.manualUse.home
+                        font: Tokens.font.body.large
+                    }
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        visible: installer.manual && installer.manualUse.swap !== ""
+                        text: Tr.tr("Swap") + ": " + installer.manualUse.swap
+                        font: Tokens.font.body.large
+                    }
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        visible: installer.hibernate
+                        text: Tr.tr("Hibernation") + ": " + root.size(installer.swapSize)
+                        font: Tokens.font.body.large
+                    }
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        visible: installer.alongside && !installer.manual
+                        text: Tr.tr("Only free space is used: nothing already on the disk is changed")
+                        color: Colours.palette.m3onSurfaceVariant
                         font: Tokens.font.body.medium
                         wrapMode: Text.Wrap
-                    }
-
-                    StyledText {
-                        Layout.fillWidth: true
-                        visible: !installer.manual
-                        text: Tr.tr("Root") + ": " + Tr.tr("new partition")
-                        font: Tokens.font.body.large
-                    }
-
-                    StyledText {
-                        Layout.fillWidth: true
-                        visible: installer.uefi
-                        text: Tr.trCtx("EFI", "partition") + ": " + (installer.espPart || (installer.manual ? "-" : Tr.tr("the disk's own")))
-                        font: Tokens.font.body.large
                     }
 
                     StyledText {
@@ -514,6 +713,16 @@ Item {
                 }
 
                 TextButton {
+                    visible: installer.step === InstallerState.Disk || installer.step === InstallerState.Partition
+                    type: TextButton.Text
+                    isRound: true
+                    horizontalPadding: Tokens.padding.largeIncreased
+                    verticalPadding: Tokens.padding.medium
+                    text: Tr.tr("Refresh")
+                    onClicked: installer.refresh()
+                }
+
+                TextButton {
                     visible: installer.step !== InstallerState.Installing
                     type: TextButton.Filled
                     isRound: true
@@ -545,6 +754,73 @@ Item {
         }
     }
 
+    // Asked before a partition is deleted: it is gone at once, not at install
+    MouseArea {
+        id: deleteDialog
+
+        anchors.fill: parent
+        visible: installer.pendingDelete !== ""
+        hoverEnabled: true
+        onClicked: installer.cancelDelete()
+
+        StyledRect {
+            anchors.fill: parent
+            color: Qt.alpha(Colours.palette.m3scrim, 0.5)
+        }
+
+        StyledRect {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - Tokens.padding.extraLargeIncreased, dialogColumn.implicitWidth + Tokens.padding.extraExtraLarge)
+            height: dialogColumn.implicitHeight + Tokens.padding.extraExtraLarge
+            radius: Tokens.rounding.extraLarge
+            color: Colours.palette.m3surfaceContainerHigh
+
+            // Clicks on the card itself don't close it
+            MouseArea {
+                anchors.fill: parent
+            }
+
+            ColumnLayout {
+                id: dialogColumn
+
+                anchors.fill: parent
+                anchors.margins: Tokens.padding.large * 1.5
+                spacing: Tokens.spacing.medium
+
+                StyledText {
+                    text: Tr.tr("Delete partition?")
+                    font: Tokens.font.body.large
+                }
+
+                StyledText {
+                    Layout.fillWidth: true
+                    text: Tr.tr("Everything on %1 will be permanently deleted.").arg(installer.pendingDelete.replace("/dev/", ""))
+                    color: Colours.palette.m3onSurfaceVariant
+                    font: Tokens.font.body.small
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                }
+
+                RowLayout {
+                    Layout.topMargin: Tokens.spacing.medium
+                    Layout.alignment: Qt.AlignRight
+                    spacing: Tokens.spacing.medium
+
+                    TextButton {
+                        text: Tr.trCtx("Cancel", "button")
+                        type: TextButton.Text
+                        onClicked: installer.cancelDelete()
+                    }
+
+                    TextButton {
+                        text: Tr.trCtx("Delete", "button")
+                        type: TextButton.Text
+                        onClicked: installer.confirmDelete()
+                    }
+                }
+            }
+        }
+    }
+
     // A list to pick one from
     component PickList: StyledRect {
         id: list
@@ -555,6 +831,8 @@ Item {
         signal chosen(item: var)
 
         implicitHeight: Math.min(200, items.length * 56 + Tokens.padding.small * 2)
+        // Never collapse to nothing when the card is short (a filled layout would otherwise)
+        Layout.minimumHeight: Math.min(120, implicitHeight)
         radius: Tokens.rounding.large
         color: Colours.tPalette.m3surfaceContainer
         clip: true

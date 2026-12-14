@@ -18,9 +18,7 @@ IconButton {
     property real fontScale: 1
 
     function exec(): void {
-        if (command.length === 1 && command[0] === "stash")
-            Stash.stash();
-        else if (!SessionManager.exec(command))
+        if (!SessionManager.exec(command))
             Quickshell.execDetached(command);
     }
 

@@ -23,7 +23,7 @@ class SessionManager : public QObject {
     // Whether the shell handles the power key instead of logind: a handle-power-key inhibitor,
     // which the system drops by itself if the shell exits
     Q_PROPERTY(bool handlePowerKey READ handlePowerKey WRITE setHandlePowerKey NOTIFY handlePowerKeyChanged)
-    // Whether the shell handles closing the lid instead of logind (Settings > Power: Stash or
+    // Whether the shell handles closing the lid instead of logind (Settings > Power: Hibernate or
     // nothing), the same way: a handle-lid-switch inhibitor
     Q_PROPERTY(bool handleLidSwitch READ handleLidSwitch WRITE setHandleLidSwitch NOTIFY handleLidSwitchChanged)
     // Whether nothing may put the computer to sleep, the lid included, whatever its setting (while a
@@ -33,6 +33,9 @@ class SessionManager : public QObject {
     // inhibitor, taken again after each resume and given up by allowSleep() once the session is
     // locked. logind sleeps anyway once InhibitDelayMaxSec has passed
     Q_PROPERTY(bool delaySleep READ delaySleep WRITE setDelaySleep NOTIFY delaySleepChanged)
+    // Whether logind can hibernate (a disk swap at least as large as the memory): the power
+    // menus only show Hibernate when it can
+    Q_PROPERTY(bool hibernateAvailable READ hibernateAvailable NOTIFY hibernateAvailableChanged)
 
 public:
     explicit SessionManager(QObject* parent = nullptr);
@@ -60,11 +63,14 @@ public:
     [[nodiscard]] bool delaySleep() const;
     void setDelaySleep(bool delay);
 
+    [[nodiscard]] bool hibernateAvailable() const;
+
 signals:
     void handlePowerKeyChanged();
     void handleLidSwitchChanged();
     void blockSleepChanged();
     void delaySleepChanged();
+    void hibernateAvailableChanged();
     void aboutToSleep();
     void resumed();
     void lockRequested();
@@ -88,6 +94,7 @@ private:
     QDBusUnixFileDescriptor m_lidSwitchInhibitor;
     QDBusUnixFileDescriptor m_blockSleepInhibitor;
     bool m_delaySleep = false;
+    bool m_hibernateAvailable = false;
     QDBusUnixFileDescriptor m_sleepInhibitor;
 };
 

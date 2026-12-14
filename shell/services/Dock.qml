@@ -200,7 +200,7 @@ Singleton {
     function openTrash(): void {
         // trash:/// has no handler of its own (xdg-open hands it to the browser), so it goes to
         // whatever opens folders
-        Quickshell.execDetached([Paths.runApp, "sh", "-c", 'app=$(xdg-mime query default inode/directory 2>/dev/null); if [ -n "$app" ] && command -v gtk-launch >/dev/null; then exec gtk-launch "${app%.desktop}" trash:///; fi; for fm in nautilus thunar nemo dolphin; do command -v "$fm" >/dev/null && exec "$fm" trash:///; done; exec gio open trash:///']);
+        Quickshell.execDetached([Paths.runApp, "sh", "-c", 'app=$(xdg-mime query default inode/directory 2>/dev/null); if [ -n "$app" ] && command -v gtk-launch >/dev/null; then exec gtk-launch "$(basename -s .desktop "$app")" trash:///; fi; for fm in nautilus thunar nemo dolphin; do command -v "$fm" >/dev/null && exec "$fm" trash:///; done; exec gio open trash:///']);
     }
 
     function emptyTrash(): void {

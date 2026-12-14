@@ -18,8 +18,7 @@ class SessionIcons : public settings::ObjectNode {
 
     CONFIG_PROPERTY(QString, logout, u"logout"_s)
     CONFIG_PROPERTY(QString, shutdown, u"power_settings_new"_s)
-    // The third button sleeps (named hibernate for the configs that set it; Apple Silicon can't
-    // hibernate, so it suspends)
+    // The third button hibernates (on Apple Silicon, which can't hibernate, its command suspends)
     CONFIG_PROPERTY(QString, hibernate, u"bedtime"_s)
     CONFIG_PROPERTY(QString, stash, u"move_to_inbox"_s)
     CONFIG_PROPERTY(QString, reboot, u"cached"_s)
@@ -30,7 +29,7 @@ class SessionCommands : public settings::ObjectNode {
 
     CONFIG_PROPERTY(QStringList, logout, { u"logout"_s })
     CONFIG_PROPERTY(QStringList, shutdown, { u"poweroff"_s })
-    CONFIG_PROPERTY(QStringList, hibernate, { u"suspend"_s })
+    CONFIG_PROPERTY(QStringList, hibernate, { u"hibernate"_s })
     // "stash" is the shell's Stash (the Stash service), not a program
     CONFIG_PROPERTY(QStringList, stash, { u"stash"_s })
     CONFIG_PROPERTY(QStringList, reboot, { u"reboot"_s })

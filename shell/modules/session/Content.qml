@@ -48,26 +48,17 @@ Column {
         command: Config.session.commands.shutdown
 
         KeyNavigation.up: logout
-        KeyNavigation.down: hibernate
+        KeyNavigation.down: hibernate.visible ? hibernate : reboot
     }
 
     SessionButton {
         id: hibernate
 
+        visible: SessionManager.hibernateAvailable
         icon: Config.session.icons.hibernate
         command: Config.session.commands.hibernate
 
         KeyNavigation.up: shutdown
-        KeyNavigation.down: stash
-    }
-
-    SessionButton {
-        id: stash
-
-        icon: Config.session.icons.stash
-        command: Config.session.commands.stash
-
-        KeyNavigation.up: hibernate
         KeyNavigation.down: reboot
     }
 
@@ -77,7 +68,7 @@ Column {
         icon: Config.session.icons.reboot
         command: Config.session.commands.reboot
 
-        KeyNavigation.up: stash
+        KeyNavigation.up: hibernate.visible ? hibernate : shutdown
     }
 
     component SessionButton: IconButton {
@@ -86,11 +77,7 @@ Column {
         required property list<string> command
 
         function exec(): void {
-            if (command.length === 1 && command[0] === "stash") {
-                // Its notice opens over everything once this panel (and its focus grab) is gone
-                root.screenState.session = false;
-                Stash.request();
-            } else if (!SessionManager.exec(command))
+            if (!SessionManager.exec(command))
                 Quickshell.execDetached(command);
         }
 

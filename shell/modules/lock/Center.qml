@@ -101,14 +101,9 @@ ColumnLayout {
             fontScale: root.centerScale
         }
         SessionButton {
+            visible: SessionManager.hibernateAvailable
             icon: Config.session.icons.hibernate
             command: Config.session.commands.hibernate
-            fontScale: root.centerScale
-        }
-        SessionButton {
-            visible: !root.lock.pam.greeter
-            icon: Config.session.icons.stash
-            command: Config.session.commands.stash
             fontScale: root.centerScale
         }
         SessionButton {

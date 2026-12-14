@@ -115,8 +115,8 @@ class GeneralConfig : public settings::ObjectNode {
     CONFIG_GLOBAL_PROPERTY(QString, language, {})
     // What the power button does: "lock", "sleep" or "poweroff" (logind's own action)
     CONFIG_GLOBAL_PROPERTY(QString, powerButton, u"lock"_s)
-    // What closing the lid does: "sleep" (logind's own), "stash" (the open apps kept, then shut
-    // down) or "nothing"
+    // What closing the lid does: "sleep" (logind's own), "hibernate" (the session written to
+    // swap, then powered off) or "nothing"
     CONFIG_GLOBAL_PROPERTY(QString, lidAction, u"sleep"_s)
     // The output (eDP-1, DVI-I-1…) that always has the shell, takes the shortcuts pressed on a
     // display without it, and holds workspace 1 (Settings > Displays). Empty: the first screen

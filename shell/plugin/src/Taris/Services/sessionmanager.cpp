@@ -62,6 +62,8 @@ SessionManager::SessionManager(QObject* parent)
     ok = bus->connect(k_loginService, m_sessionPath, k_sessionIface, u"Unlock"_s, this, SLOT(handleUnlockRequested()));
     if (!ok)
         qCWarning(lcSessionManager) << "Failed to connect to Unlock signal:" << bus->lastError().message();
+
+    m_hibernateAvailable = queryHibernateAvailable();
 }
 
 bool SessionManager::exec(const QStringList& command) {
@@ -147,7 +149,7 @@ void SessionManager::setHandleLidSwitch(bool handle) {
         return;
 
     auto msg = QDBusMessage::createMethodCall(k_loginService, k_loginPath, k_loginIface, u"Inhibit"_s);
-    msg.setArguments({ u"handle-lid-switch"_s, u"TarisOS"_s, u"Closing the lid stashes"_s, u"block"_s });
+    msg.setArguments({ u"handle-lid-switch"_s, u"TarisOS"_s, u"Closing the lid hibernates"_s, u"block"_s });
     const QDBusReply<QDBusUnixFileDescriptor> reply = bus->call(msg);
     if (!reply.isValid()) {
         qCWarning(lcSessionManager) << "Failed to take the lid switch from logind:" << reply.error().message();
@@ -188,6 +190,10 @@ void SessionManager::setBlockSleep(bool block) {
 
 bool SessionManager::delaySleep() const {
     return m_delaySleep;
+}
+
+bool SessionManager::hibernateAvailable() const {
+    return m_hibernateAvailable;
 }
 
 void SessionManager::setDelaySleep(bool delay) {
@@ -234,7 +240,12 @@ void SessionManager::suspend() {
 }
 
 void SessionManager::suspendThenHibernate() {
-    if (queryHibernateAvailable()) {
+    const bool available = queryHibernateAvailable();
+    if (available != m_hibernateAvailable) {
+        m_hibernateAvailable = available;
+        emit hibernateAvailableChanged();
+    }
+    if (available) {
         callManager(u"SuspendThenHibernate"_s);
     } else {
         // Fall back to suspend when no hibernate
@@ -244,7 +255,12 @@ void SessionManager::suspendThenHibernate() {
 }
 
 void SessionManager::hibernate() {
-    if (queryHibernateAvailable()) {
+    const bool available = queryHibernateAvailable();
+    if (available != m_hibernateAvailable) {
+        m_hibernateAvailable = available;
+        emit hibernateAvailableChanged();
+    }
+    if (available) {
         callManager(u"Hibernate"_s);
     } else {
         qCWarning(lcSessionManager) << "Hibernate unavailable, ignoring hibernate request";

@@ -128,7 +128,7 @@ PageBase {
         ToggleRow {
             last: true
             text: Tr.tr("Power buttons on the lock screen")
-            subtext: Tr.tr("Shut down, restart, sleep and stash without unlocking")
+            subtext: Tr.tr("Shut down, restart, sleep and hibernate without unlocking")
             checked: GlobalConfig.lock.enableSessionControls
             onToggled: GlobalConfig.lock.enableSessionControls = checked
         }

@@ -110,9 +110,9 @@ Scope {
         onPressed: AgentTerminal.toggleWorkspace()
     }
 
-    // Closing the lid (Settings > Power): the shell takes it from logind to stash or do nothing, and
-    // leaves it to logind to sleep. Without the shell (the greeter, or the shell not running)
-    // logind's own action applies.
+    // Closing the lid (Settings > Power): the shell takes it from logind to hibernate or do
+    // nothing, and leaves it to logind to sleep. Without the shell (the greeter, or the shell not
+    // running) logind's own action applies.
     Binding {
         target: SessionManager
         property: "handleLidSwitch"
@@ -126,8 +126,8 @@ Scope {
         description: "Closing the lid's action"
         onPressed: {
             // With another display connected the lid closes as nothing, as logind does when docked
-            if (GlobalConfig.general.lidAction === "stash" && Hypr.monitors.values.length <= 1)
-                Stash.stash();
+            if (GlobalConfig.general.lidAction === "hibernate" && Hypr.monitors.values.length <= 1)
+                SessionManager.hibernate();
         }
     }
 
