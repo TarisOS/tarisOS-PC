@@ -1,0 +1,193 @@
+--- a/src/window/proxywindow.cpp	2026-10-22 07:48:02.000000000 +0100
++++ b/src/window/proxywindow.cpp	2026-12-15 18:48:49.236065598 +0000
+@@ -56,7 +56,42 @@
+ 	// clang-format on
+ }
+ 
+-ProxyWindowBase::~ProxyWindowBase() { this->deleteWindow(true); }
++namespace {
++// Taris: QML items owned by the window proxy hold their own reference to the
++// QQuickWindow. Report any that still do before the window is deleted, so a
++// remaining one shows up in the journal instead of as a crash later.
++bool checkWindowRefs(QObject* object, QQuickWindow* window) {
++	bool found = false;
++	const auto children = object->children();
++	for (auto* child : children) {
++		if (auto* item = qobject_cast<QQuickItem*>(child)) {
++			if (item->window() == window) {
++				qWarning() << "Taris: QML item still references the window being deleted:" << item;
++				found = true;
++			}
++		}
++		if (checkWindowRefs(child, window))
++			found = true;
++	}
++	return found;
++}
++} // namespace
++
++ProxyWindowBase::~ProxyWindowBase() {
++	// Taris: unparent the content item instead of leaving it attached to a
++	// window that is about to be deleted. QML items owned by this object are
++	// not children of the QQuickWindow, so its destruction never clears their
++	// window pointer and they crash in derefWindow() later.
++	this->deleteWindow(false);
++
++	// The item children are destroyed right after this destructor; only now is
++	// it safe to let the parked windows go.
++	for (auto& window : this->mParkedWindows) {
++		if (window)
++			window->deleteLater();
++	}
++	this->mParkedWindows.clear();
++}
+ 
+ ProxyWindowBase* ProxyWindowBase::forObject(QObject* obj) {
+ 	if (auto* proxy = qobject_cast<ProxyWindowBase*>(obj)) return proxy;
+@@ -151,7 +186,12 @@
+ 	}
+ 
+ 	if (useOldWindow) return;
+-	delete this->window;
++
++	// Taris: never destroy the old window synchronously. The content item is
++	// moved to the new window by completeWindow(), which transfers the window
++	// references of the whole item subtree; the old window is then deleted from
++	// the event loop, after the move.
++	auto* oldWindow = this->window;
+ 	this->window = nullptr; // createQQuickWindow may indirectly reference this->window
+ 	this->window = this->createQQuickWindow();
+ 	this->window->setFormat(format);
+@@ -164,6 +204,13 @@
+ 	    "VK_EXT_image_drm_format_modifier",
+ 	});
+ 	this->window->setGraphicsConfiguration(graphicsConfig);
++
++	// Taris: the old window is unused now; hide it and let the event loop delete it.
++	if (oldWindow) {
++		oldWindow->setVisible(false);
++		checkWindowRefs(this, oldWindow);
++		oldWindow->deleteLater();
++	}
+ }
+ 
+ void ProxyWindowBase::createWindow() {
+@@ -175,7 +222,18 @@
+ 
+ void ProxyWindowBase::deleteWindow(bool keepItemOwnership) {
+ 	if (this->window != nullptr) emit this->windowDestroyed();
+-	if (auto* window = this->disownWindow(keepItemOwnership)) window->deleteLater();
++	auto* window = this->disownWindow(keepItemOwnership);
++	if (!window) return;
++
++	if (checkWindowRefs(this, window)) {
++		// QML items owned by this object still reference the window; deleting it
++		// now leaves them with a dangling pointer. Park it until they are gone.
++		window->setVisible(false);
++		this->mParkedWindows.append(QPointer<QQuickWindow>(window));
++		return;
++	}
++
++	window->deleteLater();
+ }
+ 
+ ProxiedWindow* ProxyWindowBase::disownWindow(bool keepItemOwnership) {
+@@ -294,28 +352,19 @@
+ }
+ 
+ void ProxyWindowBase::setVisibleDirect(bool visible) {
+-	if (this->deleteOnInvisible()) {
+-		if (visible) {
+-			if (visible == this->isVisibleDirect()) return;
+-			this->createWindow();
+-			this->polishItems();
+-			this->window->setVisible(true);
+-			this->bBackerVisibility = true;
+-		} else {
+-			if (this->window != nullptr) this->window->setVisible(false);
+-			this->bBackerVisibility = false;
+-			this->deleteWindow();
+-		}
+-	} else {
+-		if (visible && this->window == nullptr) {
+-			this->createWindow();
+-		}
++	// Taris: never destroy the QQuickWindow when the window is hidden. QML items
++	// owned by this object can keep referencing it (Qt only clears a subtree when
++	// its window reference count reaches zero), and destroying it here left them
++	// with a dangling pointer that crashed later. The window is released after the
++	// item tree, in ~ProxyWindowBase.
++	if (visible && this->window == nullptr) {
++		this->createWindow();
++	}
+ 
+-		if (this->window != nullptr) {
+-			if (visible) this->polishItems();
+-			this->window->setVisible(visible);
+-			this->bBackerVisibility = visible;
+-		}
++	if (this->window != nullptr) {
++		if (visible) this->polishItems();
++		this->window->setVisible(visible);
++		this->bBackerVisibility = visible;
+ 	}
+ }
+ 
+--- a/src/window/proxywindow.hpp	2026-10-22 07:48:02.000000000 +0100
++++ b/src/window/proxywindow.hpp	2026-12-15 18:13:19.723479886 +0000
+@@ -12,6 +12,8 @@
+ #include <qqmllist.h>
+ #include <qqmlparserstatus.h>
+ #include <qquickitem.h>
++#include <qlist.h>
++#include <qpointer.h>
+ #include <qquickwindow.h>
+ #include <qsurfaceformat.h>
+ #include <qtmetamacros.h>
+@@ -194,6 +196,9 @@
+ 	PendingRegion* mMask = nullptr;
+ 	ProxiedWindow* window = nullptr;
+ 	ProxyWindowContentItem* mContentItem = nullptr;
++	// Windows that could not be deleted yet because QML items still referenced
++	// them; they are deleted once this object (and its items) are gone.
++	QList<QPointer<QQuickWindow>> mParkedWindows;
+ 	bool reloadComplete = false;
+ 	bool ranLints = false;
+ 	bool mUpdatesEnabled = true;
+--- a/src/window/windowinterface.hpp	2026-10-22 07:48:02.000000000 +0100
++++ b/src/window/windowinterface.hpp	2026-12-15 17:26:46.361008583 +0000
+@@ -47,6 +47,10 @@
+ /// on the attached object.
+ class WindowInterface: public Reloadable {
+ 	Q_OBJECT;
++public:
++	// Taris: see the implementation - the proxy window must not die before the
++	// QML items that reference its QQuickWindow.
++	~WindowInterface() override;
+ 	// clang-format off
+ 	Q_PROPERTY(QQuickItem* contentItem READ contentItem CONSTANT);
+ 	/// If the window should be shown or hidden. Defaults to true.
+--- a/src/window/windowinterface.cpp	2026-10-22 07:48:02.000000000 +0100
++++ b/src/window/windowinterface.cpp	2026-12-15 17:26:46.361008583 +0000
+@@ -10,6 +10,21 @@
+ #include "../core/region.hpp"
+ #include "proxywindow.hpp"
+ 
++WindowInterface::~WindowInterface() {
++	// Taris: QML items owned by this interface reference the QQuickWindow of the
++	// proxy window. QObject destroys children in list order and the proxy is created
++	// before them, so it would die first and leave dangling window pointers (crash in
++	// QQuickItemPrivate::derefWindow). Hand the proxy to the event loop instead so the
++	// items are destroyed first.
++	const auto children = this->children();
++	for (auto* child : children) {
++		if (qobject_cast<ProxyWindowBase*>(child)) {
++			child->setParent(nullptr);
++			child->deleteLater();
++		}
++	}
++}
++
+ QPointF WindowInterface::itemPosition(QQuickItem* item) const {
+ 	return this->proxyWindow()->itemPosition(item);
+ }

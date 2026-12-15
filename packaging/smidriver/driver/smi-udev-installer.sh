@@ -35,7 +35,11 @@ start_service()
 
 stop_service()
 {
-  systemctl stop smiusbdisplay
+  # TarisOS: don't stop the service from udev. The driver resets the USB adapter when it
+  # starts, and udev sees that reset as a remove event; stopping here killed
+  # SMIUSBDisplayManager mid-initialisation (SIGSEGV). The driver handles USB detach itself
+  # through libusb hotplug, so it keeps running without a device.
+  true
 }
 
 EOF

@@ -11,7 +11,7 @@
 _pkgname=quickshell
 pkgname=quickshell-taris
 pkgver=0.3.2.r11.g9b0f339
-pkgrel=4
+pkgrel=5
 pkgdesc='Quickshell (git) in /opt, used by the TarisOS shell'
 arch=(x86_64 aarch64)
 url='https://git.outfoxxed.me/quickshell/quickshell'
@@ -46,9 +46,11 @@ makedepends=(
 )
 source=("$_pkgname::git+$url.git"
         'taris-volume.patch'
+        'taris-window-teardown.patch'
         'NOTICE')
 sha256sums=('SKIP'
             'b4c8b2d65aa6a98759a376e68e9e5c7884b3e96ceab18d3320effd5fe6792e91'
+            '4e3409420f36c685873b666f94f0c8fb6e725fe55218603ceb511919574c85bf'
             '2575ecb7ece53e826612340250a41ff4a7e30a063b515e075babf875eddf266c')
 
 # makepkg's own git downloader (/usr/share/makepkg/source/git.sh, pacman 7.1) with the mirror tried
