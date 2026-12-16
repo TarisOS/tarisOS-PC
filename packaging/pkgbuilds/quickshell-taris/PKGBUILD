@@ -44,7 +44,7 @@ makedepends=(
   'cmake'
   'git'
 )
-source=("$_pkgname::git+$url.git"
+source=("$_pkgname::git+$url.git#commit=9b0f339b19057f4731bf3b48293307d7ef241671"
         'taris-volume.patch'
         'taris-window-teardown.patch'
         'NOTICE')
