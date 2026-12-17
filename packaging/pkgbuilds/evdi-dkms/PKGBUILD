@@ -7,7 +7,7 @@
 _pkgname="evdi"
 pkgname="$_pkgname-dkms"
 pkgver=1.15.1
-pkgrel=2
+pkgrel=3
 pkgdesc="Kernel module to enable management of multiple screens"
 url="https://github.com/DisplayLink/evdi"
 license=(
@@ -38,15 +38,20 @@ conflicts=(
 _pkgsrc="$_pkgname-$pkgver"
 _pkgext="tar.gz"
 source=("$_pkgsrc.$_pkgext"::"$url/archive/v$pkgver/$_pkgsrc.$_pkgext"
-        'evdi-open-attached-null.patch')
+        'evdi-open-attached-null.patch'
+        'evdi-no-vblank-hold.patch')
 sha256sums=('b120df303d14be09062157aab17a8598746c0caf2e076ff3388b4091186cf2d9'
-            '77dbce9f1e71b2a4c53021c41a73d142eeeb42b035bacb545e6105e35c1addea')
+            '77dbce9f1e71b2a4c53021c41a73d142eeeb42b035bacb545e6105e35c1addea'
+            '17db295e3bbaf4eeee1bd1812ce43c10602f369fcc7b1ab91c6010fb8c36fabb')
 
 prepare() {
   sed -E -e '/^CLEAN=/d' -i "$_pkgsrc/module/dkms.conf"
   # Silicon Motion's SMIUSBDisplayManager opens its second display with
   # evdi_open_attached_to(NULL), which crashed in strlen before opening the device
   patch -Np1 -d "$_pkgsrc" -i "$srcdir/evdi-open-attached-null.patch"
+  # evdi held the compositor's page-flip completion until the USB daemon grabbed
+  # pixels, tying the whole frame loop to a slow display
+  patch -Np1 -d "$_pkgsrc" -i "$srcdir/evdi-no-vblank-hold.patch"
 }
 
 build() {

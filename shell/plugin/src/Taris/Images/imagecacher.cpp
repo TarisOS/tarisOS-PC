@@ -18,6 +18,16 @@ namespace {
 
 Q_LOGGING_CATEGORY(lcCacher, "taris.images.cacher", QtInfoMsg)
 
+// Hashing a wallpaper reads the whole file, and the same paths are requested over and
+// over while scrolling: remember the result until the file changes.
+struct HashEntry {
+    qint64 mtime;
+    qint64 size;
+    QString sha;
+};
+QHash<QString, HashEntry> hashCache;
+QMutex hashMutex;
+
 } // namespace
 
 namespace taris::images {
@@ -27,6 +37,17 @@ using Qt::StringLiterals::operator""_s;
 namespace {
 
 QString sha256sum(const QString& path) {
+    const QFileInfo info(path);
+    const qint64 mtime = info.lastModified().toSecsSinceEpoch();
+    const qint64 size = info.size();
+
+    {
+        const QMutexLocker locker(&hashMutex);
+        const auto it = hashCache.constFind(path);
+        if (it != hashCache.constEnd() && it->mtime == mtime && it->size == size)
+            return it->sha;
+    }
+
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         qCWarning(lcCacher).noquote() << "sha256sum: failed to open" << path;
@@ -37,7 +58,12 @@ QString sha256sum(const QString& path) {
     hash.addData(&file);
     file.close();
 
-    return QString::fromLatin1(hash.result().toHex());
+    const QString sha = QString::fromLatin1(hash.result().toHex());
+    {
+        const QMutexLocker locker(&hashMutex);
+        hashCache.insert(path, HashEntry{mtime, size, sha});
+    }
+    return sha;
 }
 
 QString fillSuffix(ImageCacher::FillMode fillMode) {
@@ -74,6 +100,61 @@ QString ImageCacher::cachePathFor(const QString& sourcePath, const QSize& size, 
     return cacheDir() + u'/' + filename;
 }
 
+QImage ImageCacher::scale(const QImage& source, const QSize& size, FillMode fillMode) {
+    if (source.isNull() || !size.isValid())
+        return {};
+
+    Qt::AspectRatioMode scaleMode;
+    switch (fillMode) {
+    case FillMode::Crop:
+        scaleMode = Qt::KeepAspectRatioByExpanding;
+        break;
+    case FillMode::Fit:
+        scaleMode = Qt::KeepAspectRatio;
+        break;
+    case FillMode::Stretch:
+        scaleMode = Qt::IgnoreAspectRatio;
+        break;
+    }
+
+    QImage image = source.convertToFormat(QImage::Format_ARGB32);
+    image = image.scaled(size, scaleMode, Qt::SmoothTransformation);
+    if (image.isNull())
+        return {};
+
+    if (fillMode == FillMode::Stretch)
+        return image;
+
+    QImage canvas(size, QImage::Format_ARGB32);
+    canvas.fill(Qt::transparent);
+
+    QPainter painter(&canvas);
+    painter.drawImage((size.width() - image.width()) / 2, (size.height() - image.height()) / 2, image);
+    painter.end();
+    return canvas;
+}
+
+bool ImageCacher::save(const QImage& image, const QString& cachePath) {
+    if (image.isNull() || cachePath.isEmpty())
+        return false;
+
+    const QString parent = QFileInfo(cachePath).absolutePath();
+    if (!QDir().mkpath(parent)) {
+        qCWarning(lcCacher).noquote() << "Failed to create cache dir" << parent;
+        return false;
+    }
+
+    QSaveFile saveFile(cachePath);
+    if (!saveFile.open(QIODevice::WriteOnly) || !image.save(&saveFile, "PNG") || !saveFile.commit()) {
+        qCWarning(
+            lcCacher, "Failed to save to %s: %s", qUtf8Printable(cachePath), qUtf8Printable(saveFile.errorString()));
+        return false;
+    }
+
+    qCDebug(lcCacher).noquote() << "Saved to" << cachePath;
+    return true;
+}
+
 ImageCacher* ImageCacher::instance() {
     static ImageCacher s_instance;
     return &s_instance;
@@ -106,63 +187,22 @@ void ImageCacher::schedule(const QString& sourcePath, const QString& cachePath, 
 }
 
 void ImageCacher::runJob(const QString& sourcePath, const QString& cachePath, const QSize& size, FillMode fillMode) {
-    if (QFile::exists(cachePath)) {
+    if (QFile::exists(cachePath))
         return;
-    }
 
-    QImage image(sourcePath);
-    if (image.isNull()) {
+    const QImage source(sourcePath);
+    if (source.isNull()) {
         qCWarning(lcCacher).noquote() << "Failed to decode source" << sourcePath;
         return;
     }
 
-    Qt::AspectRatioMode scaleMode;
-    switch (fillMode) {
-    case FillMode::Crop:
-        scaleMode = Qt::KeepAspectRatioByExpanding;
-        break;
-    case FillMode::Fit:
-        scaleMode = Qt::KeepAspectRatio;
-        break;
-    case FillMode::Stretch:
-        scaleMode = Qt::IgnoreAspectRatio;
-        break;
-    }
-
-    image.convertTo(QImage::Format_ARGB32);
-    image = image.scaled(size, scaleMode, Qt::SmoothTransformation);
-
+    const QImage image = scale(source, size, fillMode);
     if (image.isNull()) {
         qCWarning(lcCacher).noquote() << "Failed to scale" << sourcePath;
         return;
     }
 
-    QImage canvas;
-    if (fillMode == FillMode::Stretch) {
-        canvas = image;
-    } else {
-        canvas = QImage(size, QImage::Format_ARGB32);
-        canvas.fill(Qt::transparent);
-
-        QPainter painter(&canvas);
-        painter.drawImage((size.width() - image.width()) / 2, (size.height() - image.height()) / 2, image);
-        painter.end();
-    }
-
-    const QString parent = QFileInfo(cachePath).absolutePath();
-    if (!QDir().mkpath(parent)) {
-        qCWarning(lcCacher).noquote() << "Failed to create cache dir" << parent;
-        return;
-    }
-
-    QSaveFile saveFile(cachePath);
-    if (!saveFile.open(QIODevice::WriteOnly) || !canvas.save(&saveFile, "PNG") || !saveFile.commit()) {
-        qCWarning(
-            lcCacher, "Failed to save to %s: %s", qUtf8Printable(cachePath), qUtf8Printable(saveFile.errorString()));
-        return;
-    }
-
-    qCDebug(lcCacher).noquote() << "Saved to" << cachePath;
+    save(image, cachePath);
 }
 
 } // namespace taris::images

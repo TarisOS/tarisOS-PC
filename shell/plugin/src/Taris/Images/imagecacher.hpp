@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <qimage.h>
 #include <qmutex.h>
 #include <qobject.h>
 #include <qset.h>
@@ -25,6 +26,12 @@ public:
 
     static const QString& cacheDir();
     static QString cachePathFor(const QString& sourcePath, const QSize& size, FillMode fillMode);
+
+    // Scale and crop/pad a decoded source to exactly what the cache stores, so the
+    // provider can show a thumbnail-sized image instead of the full one.
+    static QImage scale(const QImage& source, const QSize& size, FillMode fillMode);
+    // Persist an already scaled thumbnail. Safe to call from the thread pool.
+    static bool save(const QImage& image, const QString& cachePath);
 
     void schedule(const QString& sourcePath, const QSize& size, FillMode fillMode);
     void schedule(const QString& sourcePath, const QString& cachePath, const QSize& size, FillMode fillMode);

@@ -59,9 +59,22 @@ PathView {
     Component.onCompleted: currentIndex = Wallpapers.list.findIndex(w => Wallpapers.isCurrent(w.path))
     Component.onDestruction: Wallpapers.stopPreview()
 
+    // Every preview repaints the wallpaper on every display, and the USB displays
+    // make that expensive: wait until the scroll settles before previewing.
+    Timer {
+        id: previewDebounce
+
+        interval: 200
+
+        onTriggered: {
+            if (root.currentItem)
+                Wallpapers.preview((root.currentItem as WallpaperItem).modelData.path);
+        }
+    }
+
     onCurrentItemChanged: {
         if (currentItem)
-            Wallpapers.preview((currentItem as WallpaperItem).modelData.path);
+            previewDebounce.restart();
     }
 
     implicitWidth: Math.min(numItems, count) * itemWidth

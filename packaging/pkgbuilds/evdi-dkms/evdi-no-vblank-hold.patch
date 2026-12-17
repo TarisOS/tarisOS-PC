@@ -1,0 +1,20 @@
+--- a/module/evdi_painter.c	2026-09-15 09:11:17.000000000 +0100
++++ b/module/evdi_painter.c	2026-12-14 23:35:31.443757329 +0000
+@@ -729,12 +729,11 @@
+ 
+ 		evdi_painter_send_vblank(painter);
+ 
+-		if (painter->num_dirts > 0 && painter->is_connected) {
+-			painter->crtc = crtc;
+-			painter->vblank = vblank;
+-		} else {
+-			evdi_send_vblank(crtc, vblank);
+-		}
++		/* Taris: complete the flip now instead of holding it until the
++		 * userspace client grabs pixels. A slow USB display client must not
++		 * gate the compositor's frame loop; it can grab the newest frame
++		 * when it is ready. */
++		evdi_send_vblank(crtc, vblank);
+ 
+ 		painter_unlock(painter);
+ 	} else {

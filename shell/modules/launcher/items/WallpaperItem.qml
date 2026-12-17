@@ -71,10 +71,8 @@ Item {
             anchors.fill: parent
             path: root.modelData.path
             smooth: !root.PathView.view.moving
-            sourceSize: {
-                const dpr = (QsWindow.window as QsWindow)?.devicePixelRatio ?? 1;
-                return Qt.size(image.implicitWidth * dpr, image.implicitHeight * dpr);
-            }
+            // In points: Qt asks for it at the screen's scale itself (see CachingImage)
+            sourceSize: Qt.size(image.implicitWidth, image.implicitHeight)
         }
     }
 

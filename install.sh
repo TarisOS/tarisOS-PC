@@ -108,7 +108,9 @@ install_smi_driver() {
 
   build=$(mktemp -d)
   gcc -shared -fPIC -O2 -o "$build/libevdi-nullfix.so" "$packaging/smidriver/evdi-nullfix.c" -levdi || { rm -rf "$build"; return 1; }
+  gcc -shared -fPIC -O2 -o "$build/libsmi-reset-guard.so" "$packaging/smidriver/smi-reset-guard.c" -ldl || { rm -rf "$build"; return 1; }
   sudo install -D -m 755 "$build/libevdi-nullfix.so" /usr/local/lib/libevdi-nullfix.so
+  sudo install -D -m 755 "$build/libsmi-reset-guard.so" /usr/local/lib/libsmi-reset-guard.so
   sudo install -D -m 644 "$packaging/smidriver/nullfix.conf" /etc/systemd/system/smiusbdisplay.service.d/nullfix.conf
   sudo systemctl daemon-reload
   rm -rf "$build"
