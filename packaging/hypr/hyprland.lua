@@ -107,6 +107,10 @@ hl.config({
     -- a click. Settings > Keyboard & trackpad turns tapping back on.
     touchpad = { natural_scroll = true, tap_to_click = false, disable_while_typing = true, clickfinger_behavior = true },
   },
+  -- The pointer in a hardware plane where the output has one: a software cursor repaints the whole
+  -- output on every mouse move, and the USB display adapter then re-encodes and sends that frame
+  -- each time, which makes the pointer stutter.
+  cursor = { no_hardware_cursors = 0 },
   -- A window asking to come forward gets focus and its workspace shown: an app already open when a
   -- file or link is opened with it (Files' Open with, a link in another app)
   misc = { disable_hyprland_logo = true, disable_splash_rendering = true, focus_on_activate = true },
