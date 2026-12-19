@@ -9,6 +9,7 @@ import Quickshell.Io
 import Quickshell.Services.UPower
 import Taris.Config
 import Taris.I18n
+import Taris.Services
 import qs.components
 import qs.components.controls
 import qs.modules.nexus.common
